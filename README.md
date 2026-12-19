@@ -4,7 +4,7 @@ Stroke is a local kayak technique studio for reviewing sprint footage. It tracks
 
 The app is currently a **desktop beta**, with build targets for Windows x64 and Apple Silicon Macs (M1 and newer). Analysis and project data stay on the computer; no account or cloud upload is required.
 
-![Stroke editor: video, panel tabs and timeline dock](docs/screenshots/body-analysis.png)
+![Batch practice queue with assigned athlete videos](docs/screenshots/practice-queue.png)
 
 ## Current features
 
@@ -65,9 +65,9 @@ The app is currently a **desktop beta**, with build targets for Windows x64 and 
 - Native file dialogs, crash recovery and remembered video locations
 - Light and dark themes, following the system by default and switchable from the header
 
-![Drawing over the video: an angle snapped to the arm, an arrow and a circle](docs/screenshots/drawing.png)
+![Review workspace with the clip, correction cue and timeline](docs/screenshots/review-workspace.png)
 
-![Comparar: stroke timings beside the video](docs/screenshots/compare.png)
+![Phone-sized multi-page PDF report preview](docs/screenshots/report-preview.png)
 
 The interface is in European Portuguese.
 
