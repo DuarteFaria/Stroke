@@ -74,7 +74,7 @@ module.exports = async function smokeTest({ win, dialog, api, token, data }) {
   nextOpen = process.env.STROKE_SMOKE_VIDEO;
   await capture('library.png');
   await click('Adicionar');
-  const athlete = 'Atleta ' + Date.now();
+    const athlete = process.env.STROKE_SMOKE_ATHLETE || ('Atleta ' + Date.now());
   await run(`document.querySelector('input[name=name]').value = '${athlete}'`);
   await click('Criar atleta');
   await waitFor(`document.querySelector('h1')?.innerText === '${athlete}'`);
