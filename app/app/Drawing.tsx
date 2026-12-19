@@ -132,13 +132,14 @@ export function useDrawing(o: {
     [picked, setPicked] = useState<DrawTool>('pen'),
     [style, setStyle] = useState<Look>({ color: COLORS[0][0], size: 2, dashed: false, whole: false }),
     [selectedId, setSelectedId] = useState<string | null>(null),
-    [hidePose, setHidePose] = useState(false),
     /** On a small stage the style controls fold into one button; this is that popover. */
     [styleOpen, setStyleOpen] = useState(false);
   const layerRef = useRef<LayerApi | null>(null);
   const drawings = o.project.drawings ?? NONE;
   const transitions = o.project.transitions ?? NO_RANGES;
   const on = active && o.enabled;
+  const hidePose = !o.project.showPose;
+  const setHidePose = (hide:boolean) => o.commit({...o.current.current, showPose:!hide});
   const selected =
     (on && drawings.find((x) => x.id === selectedId && visibility(x, o.time, false, transitions) > 0)) || null;
   const look: Look = selected
@@ -156,7 +157,8 @@ export function useDrawing(o: {
     setStyleOpen(false);
     setActive(value);
   }
-  function pick(next: DrawTool) {
+  function pick(next: DrawTool, momentOnly = false) {
+    if (momentOnly) setStyle(s=>({...s,whole:false}));
     layerRef.current?.cancel();
     setPicked(next);
     if (next !== 'select') setSelectedId(null);
@@ -340,6 +342,14 @@ async function renderFrame(video: HTMLVideoElement, layer: SVGSVGElement, overla
   const ctx = canvas.getContext('2d');
   if (!ctx) throw Error('Não foi possível exportar a imagem.');
   ctx.drawImage(video, 0, 0, W, H);
+  await drawLayers(ctx, layer, overlay);
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw Error('Não foi possível exportar a imagem.');
+  return blob;
+}
+
+export async function drawLayers(ctx: CanvasRenderingContext2D, layer: SVGSVGElement, overlay: SVGSVGElement | null) {
+  const { width: W, height: H } = ctx.canvas;
   const shown = layer.getBoundingClientRect().width || W;
   for (const svg of [overlay, layer]) {
     if (!svg) continue;
@@ -371,9 +381,6 @@ async function renderFrame(video: HTMLVideoElement, layer: SVGSVGElement, overla
       URL.revokeObjectURL(url);
     }
   }
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-  if (!blob) throw Error('Não foi possível exportar a imagem.');
-  return blob;
 }
 
 type Gesture =
@@ -1046,7 +1053,7 @@ export function DrawingLayer({ d }: { d: DrawingState }) {
         className="drawing-layer"
         data-on={d.on || undefined}
         data-tool={d.on ? tool : undefined}
-        data-hide-pose={(d.on && d.hidePose) || undefined}
+        data-hide-pose={d.hidePose || undefined}
         viewBox={`0 0 ${w} ${h}`}
         preserveAspectRatio="none"
         onPointerDown={down}

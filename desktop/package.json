@@ -24,12 +24,14 @@
     "extraResources": [
       { "from": "../LICENSE", "to": "LICENSE.txt" },
       { "from": "../app/desktop-dist", "to": "ui" },
+      { "from": "demo/elite", "to": "elite-demo" },
       { "from": "../build/analyzer/stroke-analyzer", "to": "analyzer" }
     ],
     "win": { "icon": "icon.ico", "target": "nsis", "artifactName": "Stroke-${version}-Windows-${arch}-Setup.${ext}" },
     "mac": {
       "target": [{ "target": "dmg", "arch": ["arm64"] }],
       "category": "public.app-category.sports",
+      "extendInfo": { "NSMicrophoneUsageDescription": "Grava a voz do treinador para o relatório do atleta." },
       "minimumSystemVersion": "14.0",
       "identity": "-",
       "hardenedRuntime": false,

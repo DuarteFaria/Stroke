@@ -2,6 +2,8 @@
 .analysis-deps/
 .local/
 models/*.task
+models/*.onnx
+models/*.zip
 models/*.download
 analysis/
 __pycache__/
@@ -18,3 +20,4 @@ release/
 *.spec
 .claude/
 *.tsbuildinfo
+docs/desktop/node_modules/

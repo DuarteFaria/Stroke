@@ -4,14 +4,18 @@ from contextlib import ExitStack
 import math, os, tempfile, threading, uuid, time, secrets, sys, json, statistics
 from collections import deque
 import cv2
+import numpy as np
 import mediapipe as mp
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from backend.region_tracking import RegionFollower
+from backend.paddle import BladeDetector, observe_paddle, stabilize_paddle
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
 MODEL = ROOT / 'models' / 'pose_landmarker_full.task'
+BLADE_MODEL = ROOT / 'backend' / 'blade.onnx'
+ARM_MODEL = ROOT / 'models' / 'rtmpose-l-384.onnx'
 app = FastAPI(title='Stroke local analyzer')
 TOKEN = os.environ.get('STROKE_TOKEN', '')
 ORIGINS = {os.environ['STROKE_ORIGIN']} if os.environ.get('STROKE_ORIGIN') else {'http://127.0.0.1:3000', 'http://localhost:3000'}
@@ -29,7 +33,7 @@ async def local_only(request: Request, call_next):
 
 @app.get('/health')
 def health():
-    return {'ok':True,'modelReady':MODEL.exists()}
+    return {'ok':True,'modelReady':MODEL.exists() and ARM_MODEL.exists() and BLADE_MODEL.exists()}
 
 def inspect_video(path):
     cap=cv2.VideoCapture(str(path))
@@ -93,7 +97,7 @@ def analyze(path,start,end,progress=lambda p:None,cancel=lambda:False,region=Non
     transitions=validate_transitions(transitions or [])
     if quality not in ('standard','detailed'): raise ValueError('quality_unknown')
     model=MODEL if quality=='standard' else MODEL.with_name('pose_landmarker_heavy.task')
-    if not model.exists(): raise ValueError('model_missing')
+    if not model.exists() or not ARM_MODEL.exists() or not BLADE_MODEL.exists(): raise ValueError('model_missing')
     max_fps=15 if quality=='standard' else 30
     region=validate_region(region)
     if follow and region is None: raise ValueError('follow_needs_region')
@@ -102,6 +106,8 @@ def analyze(path,start,end,progress=lambda p:None,cancel=lambda:False,region=Non
     if any(b>meta['duration']+.1 for a,b in transitions): raise ValueError('transition_beyond_video')
     if not (0<=start<end<=meta['duration']+.1) or end-start>120:
         raise ValueError('segment_invalid')
+    blade=BladeDetector()
+    arms=cv2.dnn.readNetFromONNX(str(ARM_MODEL))
     cap=cv2.VideoCapture(str(path)); frames=[]
     options=mp.tasks.vision.PoseLandmarkerOptions(base_options=mp.tasks.BaseOptions(model_asset_path=str(model)),running_mode=mp.tasks.vision.RunningMode.VIDEO,num_poses=1,min_pose_detection_confidence=.4,min_pose_presence_confidence=.4,min_tracking_confidence=.5)
     # Decode each source frame; inference is sampled at the selected cap. Preserve decoder timestamps.
@@ -110,9 +116,15 @@ def analyze(path,start,end,progress=lambda p:None,cancel=lambda:False,region=Non
     try:
         cap.set(cv2.CAP_PROP_POS_FRAMES,first)
         with ExitStack() as detector_scope:
-            detector=detector_scope.enter_context(mp.tasks.vision.PoseLandmarker.create_from_options(options))
+            def restart_detector():
+                detector_scope.close()
+                return detector_scope.enter_context(mp.tasks.vision.PoseLandmarker.create_from_options(options))
+
+            detector=restart_detector()
             last_t=start-1e-6
             reset_pending=False
+            search=None
+            reacquiring=False
             for index in range(first,last+1):
                 if cancel(): return None
                 ok,bgr=cap.read()
@@ -151,14 +163,25 @@ def analyze(path,start,end,progress=lambda p:None,cancel=lambda:False,region=Non
                     continue
                 restarted=reset_pending
                 if reset_pending:
-                    detector_scope.close()
-                    detector=detector_scope.enter_context(mp.tasks.vision.PoseLandmarker.create_from_options(options))
+                    detector=restart_detector()
                     follower=RegionFollower(region) if follow else None
+                    search=None
+                    reacquiring=False
                     reset_pending=False
                 source_h,source_w=bgr.shape[:2]
                 active_region=dict(follower.region) if follower else region
                 x0,y0,x1,y1=crop_bounds(active_region,source_w,source_h)
-                bgr=bgr[y0:y1,x0:x1]
+                source=bgr
+                crop=bgr[y0:y1,x0:x1]
+                bgr=crop
+                if reacquiring and t-search[0]<=.5:
+                    # Preserve the VIDEO tracker's coordinate system during local reacquisition.
+                    _,cx,cy,r=search
+                    cx-=x0
+                    cy-=y0
+                    bgr=np.zeros_like(crop)
+                    window=np.s_[max(0,cy-r):cy+r,max(0,cx-r):cx+r]
+                    bgr[window]=crop[window]
                 if max(bgr.shape[:2])>1280:
                     bgr=cv2.resize(bgr,None,fx=1280/max(bgr.shape[:2]),fy=1280/max(bgr.shape[:2]))
                 rgb=cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB)
@@ -166,6 +189,15 @@ def analyze(path,start,end,progress=lambda p:None,cancel=lambda:False,region=Non
                 points=None
                 if result.pose_landmarks:
                     points=[{'x':float((x0+p.x*(x1-x0))/source_w),'y':float((y0+p.y*(y1-y0))/source_h),'v':float(min(p.visibility,p.presence))} for p in result.pose_landmarks[0]]
+                    torso=np.array([(points[j]['x']*source_w-x0,points[j]['y']*source_h-y0) for j in (11,12,23,24)])
+                    center=torso.mean(axis=0)
+                    shoulders=torso[:2].mean(0)
+                    hips=torso[2:].mean(0)
+                    if search and not frames[-1]['points'] and (
+                            np.linalg.norm(center+[x0,y0]-search[1:3])>search[3] or shoulders[1]>=hips[1]):
+                        points=None
+                        reacquiring=True
+                        detector=restart_detector()
                 # Hip-relative metres: never apply image crop offsets/scales to these.
                 world=None
                 landmarks=getattr(result,'pose_world_landmarks',None)
@@ -175,12 +207,39 @@ def analyze(path,start,end,progress=lambda p:None,cancel=lambda:False,region=Non
                     if all(math.isfinite(p[k]) and abs(p[k])<=10 for p in candidate for k in ('x','y','z')):
                         world=candidate
                 frame={'t':t,'points':points,'worldPoints':world,'quality':quality,'model':model.name}
+                if points:
+                    reacquiring=False
+                    length=max(np.linalg.norm(shoulders-hips),.85*np.linalg.norm(torso[0]-torso[1]))
+                    if length>=8 and min(points[j]['v'] for j in (11,12))>=.5:
+                        cx,cy=center
+                        search=(t,x0+round(cx),y0+round(cy),round(1.8*length))
+                        scale=288/(3.6*length)
+                        matrix=np.array([[scale,0,144-cx*scale],[0,scale,192-cy*scale]])
+                        patch=cv2.warpAffine(crop,matrix,(288,384))
+                        blob=cv2.dnn.blobFromImage(patch,mean=(123.675,116.28,103.53),swapRB=True)
+                        blob/=np.array([58.395,57.12,57.375],np.float32)[:,None,None]
+                        arms.setInput(blob)
+                        sx,sy=arms.forward(arms.getUnconnectedOutLayersNames())
+                        # SimCC bins are half-pixels. COCO 7–10 correspond to MediaPipe 13–16.
+                        xy=(np.column_stack((sx[0].argmax(1),sy[0].argmax(1)))*.5-[144,192])/scale+center
+                        scores=np.minimum(sx[0].max(1),sy[0].max(1))
+                        if np.linalg.norm(xy[5:7].mean(0)-shoulders)<.5*length:
+                            for j in range(7,11):
+                                x,y=xy[j]
+                                if scores[j]>=.4 and 0<=x<x1-x0 and 0<=y<y1-y0:
+                                    points[j+6]={'x':float((x+x0)/source_w),'y':float((y+y0)/source_h),'v':min(1.,float(scores[j]))}
+                                    frame['model']=model.name+'+'+ARM_MODEL.name
+                        frame.update(observe_paddle(source, points, source_w, source_h, hips+[x0,y0], length, blade))
+                    else:
+                        search=None
                 if restarted: frame['breakBefore']=True
                 if follower:
                     frame.update(region=active_region, regionStatus=follower.update(points))
                 frames.append(frame)
                 progress(min(99,round((index-first+1)/max(1,last-first+1)*100)))
     finally: cap.release()
+    if any(f.get('waterline') for f in frames):
+        stabilize_paddle(frames, source_w, source_h)
     detected=sum(f['points'] is not None for f in frames)
     return {**meta,'frames':frames,'start':start,'end':end,'sampleFps':meta['fps']/step,'detected':detected,'total':len(frames),'cuts':cuts}
 
@@ -208,7 +267,7 @@ async def submit(file:UploadFile=File(...),start:float=Form(...),end:float=Form(
     try: selected_region=validate_region(json.loads(region) if region is not None else None)
     except (ValueError,TypeError) as exc: raise HTTPException(400,str(exc)) from exc
     if follow and selected_region is None: raise HTTPException(400,'follow_needs_region')
-    if not MODEL.exists(): raise HTTPException(503,'model_missing')
+    if not MODEL.exists() or not ARM_MODEL.exists() or not BLADE_MODEL.exists(): raise HTTPException(503,'model_missing')
     if not all(math.isfinite(x) for x in [start,end]) or not 0<=start<end or end-start>120:
         raise HTTPException(400,'segment_invalid')
     with LOCK:

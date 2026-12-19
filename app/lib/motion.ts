@@ -83,7 +83,12 @@ export function cautiousLegs(points: Point[] | null, flags: MotionFlag[], t: num
   return out;
 }
 export type Region = { x: number; y: number; width: number; height: number };
-export type Frame = { t: number; points: Point[] | null; worldPoints?: WorldPoint[] | null; region?: Region; regionStatus?: 'following' | 'uncertain'; quality?: 'standard' | 'detailed'; model?: string; transition?: boolean; breakBefore?: boolean };
+export const MAX_FRAMES = 20000, PROJECT_BYTES = 192 * 1024 ** 2;
+export type Frame = {
+  shaft?: [number, number, number, number];
+  waterline?: [number, number, number, number];
+  contact?: 'Left' | 'Right';
+  t: number; points: Point[] | null; worldPoints?: WorldPoint[] | null; region?: Region; regionStatus?: 'following' | 'uncertain'; quality?: 'standard' | 'detailed'; model?: string; transition?: boolean; breakBefore?: boolean };
 export function validRegion(r: Region): boolean {
   return !!r && [r.x, r.y, r.width, r.height].every(Number.isFinite) &&
     r.x >= 0 && r.y >= 0 && r.width >= .05 && r.height >= .05 &&
@@ -106,12 +111,55 @@ export type EventMark = {
   side: 'Left' | 'Right';
   source?: 'automatic' | 'manual';
   review?: 'suggested' | 'confirmed' | 'skipped';
+  evidence?: 'paddle';
   originalT?: number;
 };
+export const areas = ['Entrada','Tração','Saída','Recuperação','Rotação','Pernas','Postura','Simetria','Regularidade'] as const;
+export const ratings = ['Bom','A melhorar','Prioridade','Sem visibilidade'] as const;
+export const effortOptions = {
+  intensity: ['Técnica','Leve','Moderada','Forte','Máxima'],
+  view: ['Lateral esquerda','Lateral direita','Frontal','Traseira','Diagonal'],
+  fatigue: ['Baixa','Média','Alta'],
+} as const;
+export type Effort = {boat?:string; conditions?:string; distance?:number; speed?:number} &
+  {[K in keyof typeof effortOptions]?: typeof effortOptions[K][number]};
+export const outcomes = ['Em curso','Atingido','Reformular'] as const;
+export function validDate(value:unknown):value is string {
+  return typeof value==='string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !value.startsWith('0000') &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10)===value;
+}
+export type Goal = {goal:string;followUp?:string;outcome?:typeof outcomes[number]};
+export type Feedback = Partial<Goal> & {
+  language?: 'pt' | 'en';
+  crop?: number;
+  pages?: {moment:number; cue:string; priority?: typeof areas[number]; crop?:number}[];
+  previousGoals?: Goal[];
+  confirmPlan?: boolean;
+  priority?: typeof areas[number];
+  ratings: Partial<Record<typeof areas[number], typeof ratings[number]>>;
+  manual?: boolean; cue: string; drill: string; moment?: number; voice?: string; voiceStart?: number; voiceEnd?: number;
+};
 export type Project = {
+  effort?: Effort;
+  athleteId?: string;
+  clipId?: string;
+  exported?: boolean;
+  shared?: boolean;
+  slowMotion?: number;
+  showPose?: boolean;
+  showRaw?: boolean;
+  showTarget?: boolean;
+  showPaths?: boolean;
+  showAngles?: boolean;
+  practice?: string;
+  practiceId?: string;
+  feedback?: Feedback;
+  athlete?: string;
+  sessionDate?: string;
   version: 1 | 2;
   name: string;
   video: {
+    sha256?: string;
     name: string;
     size: number;
     duration: number;
@@ -232,6 +280,12 @@ export function keyAt(
   }
   return out;
 }
+export function paddleAt(p: Pick<Project, 'paddle' | 'transitions'>, t: number) {
+  if (!p.transitions?.length) return keyAt(p.paddle, t, false);
+  if (transitionAt(t, p.transitions)) return {};
+  const [start,end] = shotAt(t, p.transitions);
+  return keyAt(p.paddle.filter(k => k.t >= start && k.t <= end && !transitionAt(k.t, p.transitions)), t, false);
+}
 export function applyOffsets(
   pose: Point[] | null,
   keys: Key[],
@@ -295,6 +349,15 @@ export function angle(
     ? null
     : (Math.acos(clamp((u[0] * v[0] + u[1] * v[1]) / norm, -1, 1)) * 180) /
         Math.PI;
+}
+export function projectedAngle(points: Point[] | null, i: number, w: number, h: number) {
+  if (!points) return null;
+  const [a,b,c] = [points[i],points[i+2],points[i+4]];
+  const length = (p: Point) => Math.hypot((p.x-b.x)*w,(p.y-b.y)*h);
+  const x = length(a), y = length(c);
+  if (Math.min(a.v,b.v,c.v)<.8 || Math.min(x,y)<Math.max(8,.35*Math.max(x,y))) return null;
+  const degrees = angle(a,b,c,w,h);
+  return degrees !== null && degrees>=15 && degrees<=175 ? Math.round(degrees) : null;
 }
 export function paddleAngle(
   p: Record<string, Point>,
@@ -367,6 +430,48 @@ export function removeTransition(p: Project, index: number): Project {
 /** The transition `t` falls in, if any. */
 export const transitionAt = (t: number, transitions: [number, number][] = []) =>
   transitions.find(([a, b]) => t >= a && t <= b);
+export function undoVideo(snapshot: Project, current: Project): Project {
+  const {athlete, athleteId, sessionDate, notes, feedback, effort} = current;
+  return {...snapshot, slowMotion:current.slowMotion, athlete, athleteId, sessionDate, notes, feedback, effort, exported:false};
+}
+
+export function reviewIssue(p: Project) {
+  const f = p.feedback;
+  const [start,end] = p.segment;
+  if (!p.athlete?.trim()) return 'Escolhe o atleta em Sessão.';
+  if (f?.confirmPlan) return 'Confirma o plano para a nova prioridade.';
+  if (f?.followUp && !validDate(f.followUp)) return 'Indica uma data de revisão válida.';
+  if (f?.followUp && !f.goal?.trim()) return 'Escreve o objetivo a rever ou limpa a data de revisão.';
+  if (f?.followUp && p.sessionDate && f.followUp < p.sessionDate) return 'Escolhe uma revisão a partir da data da sessão.';
+  if (end-start > 120) return 'Reduz o trecho a 120 s.';
+  if (!f?.manual && !p.frames.some(frame=>frame.points && frame.t>=start && frame.t<end))
+    return 'Confirma a revisão sem esqueleto ou ajusta a deteção.';
+  if (f?.moment !== undefined && (f.moment < start || f.moment >= end)) return 'O momento ficou fora do trecho. Ajusta o trecho ou limpa a marca.';
+  if (transitionAt(f?.moment ?? start,p.transitions)) return 'Marca um momento fora do corte de câmara.';
+  for (const [i,page] of (f?.pages ?? []).entries()) {
+    if (page.moment < start || page.moment >= end || transitionAt(page.moment,p.transitions))
+      return `Página ${i+2} · escolhe outro momento dentro do trecho, fora dos cortes.`;
+    if (!page.cue.trim()) return `Página ${i+2} · escreve uma indicação ou remove a página.`;
+  }
+  if (!f || !f.priority || !f.cue.trim() || !f.drill.trim())
+    return 'Escolhe a prioridade e preenche a correção e o exercício.';
+}
+
+export function trackingQuality(p: Project) {
+  const frames = p.frames.filter(f => f.t >= p.segment[0] && f.t < p.segment[1]);
+  const poses = frames.filter(f => f.points);
+  if (!poses.length) return 'Sem pose detetada';
+  const wrists = poses.filter(f => Math.min(f.points![15].v,f.points![16].v) >= .5).length;
+  const gap = Math.max(.25,2 / p.video.fps);
+  const uncovered = frames[0].t-p.segment[0]>gap || p.segment[1]-frames.at(-1)!.t>gap ||
+    frames.some((f,i)=>i>0 && f.t-frames[i-1].t>gap);
+  const interrupted = poses.some((f,i)=>i>0 && f.t-poses[i-1].t>gap);
+  return [uncovered && 'Parte do trecho sem análise', !uncovered && (interrupted || poses.length < frames.length * .8) && 'Deteção incompleta',
+    wrists < frames.length * .8 && 'Pulsos visíveis em ' + Math.round(100*wrists/frames.length) + '%',
+    p.transitions?.some(([a,b]) => a < p.segment[1] && b > p.segment[0]) && 'Corte de câmara'
+  ].filter(Boolean).join(' · ');
+}
+
 export function emptyProject(): Project {
   return {
     version: 2,
@@ -396,6 +501,52 @@ export function parseProject(value: unknown): Project {
     if (!validRegion(r)) return fail();
   }
   const num = (x: unknown) => typeof x === 'number' && Number.isFinite(x);
+  if (p.slowMotion !== undefined && (!num(p.slowMotion) || p.slowMotion < 1 || p.slowMotion > 100)) return fail();
+  if ([p.showPose,p.showRaw,p.showTarget,p.showPaths,p.showAngles].some(x=>x!==undefined && typeof x!=='boolean')) return fail();
+  if (p.shared !== undefined && typeof p.shared !== 'boolean') return fail();
+  if (p.exported !== undefined && typeof p.exported !== 'boolean') return fail();
+  if ([p.athleteId,p.clipId].some(v => v !== undefined && (typeof v !== 'string' || !v || v.length > 120))) return fail();
+  if ([p.practice,p.practiceId].some(v => v !== undefined && (typeof v !== 'string' || v.length > 100))) return fail();
+  const effort = p.effort;
+  if (effort !== undefined && (!effort || typeof effort !== 'object' || Array.isArray(effort) ||
+    [effort.boat,effort.conditions].some(v=>v!==undefined && (typeof v!=='string' || v.length>160)) ||
+    [effort.speed,effort.distance].some(v=>v!==undefined && (!num(v) || v<0.01)) ||
+    Object.entries(effortOptions).some(([k,options])=>{
+      const v = effort[k as keyof typeof effortOptions];
+      return v !== undefined && !options.some(o=>o===v);
+    }))) return fail();
+  const review = p.feedback;
+  const validCrop = (crop?:number) => crop === undefined || (num(crop) && crop>=0 && crop<=100);
+  if (review !== undefined && (!review || !review.ratings || typeof review.ratings !== 'object' ||
+      (review.goal !== undefined && (typeof review.goal !== 'string' || review.goal.length>140)) ||
+      (review.language !== undefined && !['pt','en'].includes(review.language)) ||
+      !validCrop(review.crop) ||
+      (review.pages !== undefined && (!Array.isArray(review.pages) || review.pages.length>9 || review.pages.some(page=>
+        !page || !num(page.moment) || page.moment<0 || page.moment>p.video.duration || !validCrop(page.crop) ||
+        (page.priority !== undefined && !areas.includes(page.priority)) ||
+        typeof page.cue!=='string' || page.cue.length>140))) ||
+      (review.outcome !== undefined && !outcomes.includes(review.outcome)) ||
+      (review.followUp !== undefined && !validDate(review.followUp)) ||
+      (review.confirmPlan !== undefined && typeof review.confirmPlan!=='boolean') ||
+      (review.previousGoals !== undefined && (!Array.isArray(review.previousGoals) || review.previousGoals.some(g=>
+        !g || typeof g.goal!=='string' || g.goal.length>140 || (g.followUp!==undefined && !validDate(g.followUp)) ||
+        (g.outcome!==undefined && !outcomes.includes(g.outcome))))) ||
+      (review.priority !== undefined && !areas.includes(review.priority)) ||
+      (review.manual !== undefined && typeof review.manual !== 'boolean') ||
+      Array.isArray(review.ratings) || Object.entries(review.ratings).some(([area, value]) =>
+        !areas.some(a => a === area) || !ratings.includes(value)) ||
+      Object.values(review.ratings).filter(v => v === 'Prioridade').length + Number(!!review.priority) > 1 ||
+      [review.cue,review.drill].some(v => typeof v !== 'string' || v.length > 140) ||
+      [review.moment,review.voiceStart,review.voiceEnd].some(t => t !== undefined && (!num(t) || t < 0 || t > p.video?.duration)) ||
+      (review.voice !== undefined && (typeof review.voice !== 'string' || review.voice.length > 6000000 ||
+        !/^data:audio\/webm;base64,[A-Za-z0-9+/]+=*$/.test(review.voice))))) return fail();
+  if (review) {
+    const legacy = areas.find(a => review.ratings[a] === 'Prioridade');
+    if (legacy) {
+      review.priority = legacy;
+      delete review.ratings[legacy];
+    }
+  }
   const point = (x: Point) =>
     x &&
     num(x.x) &&
@@ -408,9 +559,12 @@ export function parseProject(value: unknown): Project {
   if (
     ![1, 2].includes(p.version) ||
     typeof p.name !== 'string' ||
+    (p.athlete !== undefined && (typeof p.athlete !== 'string' || p.athlete.length > 100)) ||
+    (p.sessionDate !== undefined && (typeof p.sessionDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(p.sessionDate))) ||
     typeof p.notes !== 'string' ||
     typeof p.targetEnabled !== 'boolean' ||
     !p.video ||
+    (p.video.sha256 !== undefined && (typeof p.video.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(p.video.sha256))) ||
     typeof p.video.name !== 'string' ||
     !num(p.video.size) ||
     p.video.size < 0 ||
@@ -438,13 +592,18 @@ export function parseProject(value: unknown): Project {
     return fail();
   if (
     !Array.isArray(p.frames) ||
-    p.frames.length > 20000 ||
+    p.frames.length > MAX_FRAMES ||
     p.frames.some(
       (f, i) =>
         !f ||
         !validTime(f.t) ||
         (f.transition !== undefined && typeof f.transition !== 'boolean') ||
         (f.breakBefore !== undefined && typeof f.breakBefore !== 'boolean') ||
+        (f.shaft !== undefined && (!Array.isArray(f.shaft) || f.shaft.length !== 4 ||
+          !f.shaft.every(v => num(v) && v >= 0 && v <= 1))) ||
+        (f.waterline !== undefined && (!Array.isArray(f.waterline) || f.waterline.length !== 4 ||
+          !f.waterline.every(v => num(v) && Math.abs(v) <= 10) || f.waterline[3] <= 0)) ||
+        (f.contact !== undefined && (!f.shaft || !f.waterline || !['Left','Right'].includes(f.contact))) ||
         (f.model !== undefined && (typeof f.model !== 'string' || f.model.length > 100)) ||
         (f.quality !== undefined && !['standard','detailed'].includes(f.quality)) ||
         (f.region !== undefined && !validRegion(f.region)) ||
@@ -494,6 +653,7 @@ export function parseProject(value: unknown): Project {
         !['Left', 'Right'].includes(e.side) ||
         (e.source !== undefined && !['automatic', 'manual'].includes(e.source)) ||
         (e.review !== undefined && !['suggested', 'confirmed', 'skipped'].includes(e.review)) ||
+        (e.evidence !== undefined && e.evidence !== 'paddle') ||
         (e.originalT !== undefined && !validTime(e.originalT)),
     )
   )

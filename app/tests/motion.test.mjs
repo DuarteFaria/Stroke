@@ -12,7 +12,8 @@ import {
   editCorrection,
   angle,
   paddleAngle,
-  emptyProject,
+  paddleAt,
+  emptyProject, projectedAngle, undoVideo, reviewIssue, trackingQuality,
   parseProject,
   mergeRanges,
   removeTransition,
@@ -59,6 +60,52 @@ test('motion review flags spikes and swaps without flagging steady fast motion o
   assert.deepEqual(motionFlags(frames,1000,1000),[]);
   frames[1].points=null;
   assert.deepEqual(motionFlags(frames,1000,1000),[]);
+});
+test('video history keeps recipient, review and private fields together', () => {
+  const prior = {...emptyProject(),athlete:'Ana',athleteId:'A',exported:true};
+  const now = {...prior,slowMotion:4,segment:[1,3],effort:{boat:'K1',speed:12},athlete:'Bruno',athleteId:'B',notes:'private',sessionDate:'2026-12-17',feedback:{cue:'Bruno',drill:'10',voice:'recording',priority:'Entrada',ratings:{Entrada:'Bom'}}};
+  const undone = undoVideo(prior,now);
+  assert.deepEqual(undone,{...now,segment:prior.segment,exported:false});
+  assert.deepEqual(undoVideo(now,undone),{...now,exported:false});
+});
+test('PDF requires an in-shot moment but a separate recording can outlive a trim', () => {
+  const p = {...emptyProject(),athlete:'Ana',segment:[1,3],feedback:{priority:'Entrada',ratings:{Entrada:'Bom'},cue:'Alonga',drill:'10',voice:'recording',voiceStart:1,voiceEnd:3,moment:1}};
+  assert.ok(reviewIssue(p));
+  p.feedback.manual=true;
+  assert.equal(reviewIssue(p),undefined);
+  assert.equal(reviewIssue({...p,feedback:{...p.feedback,voiceStart:0,voiceEnd:4}}),undefined);
+  assert.ok(reviewIssue({...p,transitions:[[1,1.3]]}));
+  assert.ok(reviewIssue({...p,feedback:{...p.feedback,moment:undefined},transitions:[[1,1.3]]}));
+  const pages = [{moment:2,cue:'Aqui'}];
+  assert.equal(reviewIssue({...p,feedback:{...p.feedback,pages}}),undefined);
+  assert.ok(reviewIssue({...p,feedback:{...p.feedback,pages},transitions:[[1.8,2.1]]}));
+  for (const change of [{confirmPlan:true},{moment:3},{pages:[{moment:3,cue:'Aqui'}]},{pages:[{moment:2,cue:' '}] }]) assert.ok(reviewIssue({...p,feedback:{...p.feedback,...change}}));
+});
+test('quality separates absent poses from hidden wrists and camera cuts inside the clip', () => {
+  const p = emptyProject();
+  p.frames = [{t:1,points:null}];
+  assert.match(trackingQuality(p),/Sem pose/);
+  p.frames[0].points = pose();
+  p.frames[0].points[15].v = .1;
+  p.transitions = [[2,3]];
+  assert.match(trackingQuality(p),/Pulsos.*Corte/);
+  p.frames[0].points[15].v = 1;
+  p.transitions = [];
+  assert.match(trackingQuality(p),/sem análise/);
+  p.segment = [1,1.1];
+  assert.equal(trackingQuality(p),'');
+  p.segment=[0,3];
+  p.frames=Array.from({length:45},(_,i)=>({t:i/15,points:i>=15 && i<22 ? null : pose()}));
+  assert.match(trackingQuality(p),/incompleta/);
+});
+test('coach feedback keeps clip timing, one plan priority and independent page areas', () => {
+  const p = emptyProject();
+  p.video.duration = 20;
+  const feedback = {priority:'Entrada',ratings:{Entrada:'Bom'}, cue:'Alonga', drill:'10 remadas', moment:5, pages:[{moment:6,cue:'Aqui',priority:'Saída',crop:40}], voiceStart:2, voice:'data:audio/webm;base64,YQ=='};
+  assert.deepEqual(parseProject({...p,feedback:structuredClone(feedback)}).feedback, feedback);
+  assert.deepEqual(parseProject({...p,feedback:{...feedback,priority:undefined,ratings:{Entrada:'Prioridade'}}}).feedback, {...feedback,ratings:{}});
+  for (const change of [{priority:'unknown'}, {ratings:{Entrada:'Prioridade',Saída:'Prioridade'}}, {voiceStart:-1}, {moment:21}, {pages:[{moment:22,cue:'Aqui'}]}, {pages:[{moment:6,cue:'Aqui',priority:'unknown',crop:40}]}, {pages:[{moment:6,cue:'Aqui',crop:-1}]}, {voice:'https://example.com/audio'}])
+    assert.throws(() => parseProject({...p,feedback:{...feedback,...change}}));
 });
 test('transitions survive saving and prevent interpolation over a restart', () => {
   const p=emptyProject();p.video.duration=20;p.transitions=[[1,2]];
@@ -141,6 +188,10 @@ test('target offsets preserve baseline motion and interpolate separate from corr
 });
 test('paddle positions do not extrapolate outside annotated interval', () => {
   const keys = upsert(upsert([], 1, 'a', pt(0.1)), 2, 'a', pt(0.3));
+  const project = {paddle: keys, transitions: [[1.6,1.8]]};
+  assert.deepEqual(paddleAt(project, 1.5), {});
+  assert.deepEqual(paddleAt(project, 1.7), {});
+  assert.equal(paddleAt(project, 2).a.x, .3);
   assert.deepEqual(keyAt(keys, 0, false), {});
   assert.deepEqual(keyAt(keys, 3, false), {});
   assert.ok(Math.abs(keyAt(keys, 1.5, false).a.x - 0.2) < 1e-8);
@@ -205,4 +256,13 @@ test('removing a camera cut stops it splitting strokes and is remembered', () =>
   assert.equal(p.frames[2].breakBefore, true);
   assert.deepEqual(parseProject(JSON.parse(JSON.stringify(q))).rejectedCuts, [[5, 5.04]]);
   assert.throws(() => parseProject({ ...q, rejectedCuts: [[3, 1]] }));
+});
+
+test('projected angles abstain on foreshortened, occluded or collapsed limbs',()=>{
+  const points=[pt(.3,.4),null,pt(.4,.4),null,pt(.4,.6)];
+  assert.equal(projectedAngle(points,0,1000,500),90);
+  for (const p of [pt(.4,.41),pt(.3,.405),pt(.4,.6,.7),pt(.5,.4)]) {
+    points[4]=p;
+    assert.equal(projectedAngle(points,0,1000,500),null);
+  }
 });

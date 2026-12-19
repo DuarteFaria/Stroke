@@ -43,7 +43,7 @@ def scene(hue,shift=0,light=0):
     return main.cv2.cvtColor(hsv,main.cv2.COLOR_HSV2BGR)
 
 
-def analyze_frames(monkeypatch,images,**extra):
+def analyze_frames(monkeypatch,images,positions=None,**extra):
     class Capture:
         index=-1
         def set(self,*args): pass
@@ -55,8 +55,11 @@ def analyze_frames(monkeypatch,images,**extra):
     class Detector:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def detect_for_video(self,*args):
-            return SimpleNamespace(pose_landmarks=[[SimpleNamespace(x=.5,y=.5,visibility=1,presence=1)]*33])
+        def detect_for_video(self,frame,ms):
+            x=positions[ms//100] if positions else .5
+            if x is None: return SimpleNamespace(pose_landmarks=[])
+            return SimpleNamespace(pose_landmarks=[[SimpleNamespace(
+                x=x,y=.65 if positions and j in (23,24) else .5,visibility=1,presence=1) for j in range(33)]])
     n=len(images)
     monkeypatch.setattr(main,'inspect_video',lambda _:dict(fps=10,duration=n/10,frameCount=n,width=128,height=72))
     monkeypatch.setattr(main.cv2,'VideoCapture',lambda _:Capture())
@@ -91,3 +94,10 @@ def test_cut_inside_user_transition_is_not_duplicated(monkeypatch):
     # the shot really ends at the cut.
     result=analyze_frames(monkeypatch,images,transitions=[[.7,.9]])
     assert result['cuts']==[[pytest.approx(.5),pytest.approx(.9)]] and result['frames'][6].get('breakBefore')
+
+
+def test_reacquisition_rejects_distant_paddler_even_after_timeout_until_cut(monkeypatch):
+    xs=[.25,None,.8,.26,None,.8,None,None,None,.8,None,.8]
+    result=analyze_frames(monkeypatch,[scene(0)]*11+[scene(100)],positions=xs)
+    assert [f['points'][11]['x'] if f['points'] else None for f in result['frames']] == [
+        .25,None,None,.26,None,None,None,None,None,None,None,.8]
