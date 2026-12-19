@@ -1,5 +1,13 @@
 'use client';
+import { exportClip, playbackUrl, saveExport } from './exportClip';
 import StrokeComparison from './StrokeComparison';
+import { EffortFields } from './Progression';
+import Review, { ReportSheet } from './Review';
+import { createPortal } from 'react-dom';
+import SessionDate from './SessionDate';
+import Library from './Library';
+import Sessions, { loadSessions } from './Sessions';
+import { mergeSuggestions, suggestStrokes, sessionStats } from '@/lib/strokes';
 import Pose3D from './Pose3D';
 import { useDrawing, DrawingLayer, DrawingToolbar } from './Drawing';
 import ThemeToggle from './ThemeToggle';
@@ -8,7 +16,7 @@ import Timeline, { fmt, type EditMode } from './Timeline';
 import Shortcuts from './Shortcuts';
 import { clock, useClock } from '@/lib/clock';
 import { editorKeysBlocked } from '@/lib/keys';
-import { desktop, analyzerFetch, analyzerError, desktopVideoFile, type DesktopProject, type DesktopVideo } from '@/lib/desktop';
+import { desktop, analyzerFetch, detect, videoHash, type Athlete, type Practice, type DesktopProject, type DesktopVideo } from '@/lib/desktop';
 import {
   useState,
   useRef,
@@ -18,9 +26,12 @@ import {
   useLayoutEffect,
 } from 'react';
 import {
+  ClipboardCheck,
   Upload,
   Download,
   FolderOpen,
+  Users,
+  NotebookPen,
   Play,
   Pause,
   SkipBack,
@@ -29,7 +40,6 @@ import {
   Redo2,
   ScanLine,
   ChartNoAxesColumn,
-  Plus,
   X,
   Info,
   CircleCheck,
@@ -37,8 +47,8 @@ import {
   LoaderCircle,
   Check,
   Keyboard,
+  Layers,
   PersonStanding,
-  Ruler,
   Target,
   Rotate3d,
   PanelRightClose,
@@ -66,6 +76,7 @@ import {
   AlertDialogAction,
 } from '@/components/ui/alert-dialog';
 import {
+  MAX_FRAMES, PROJECT_BYTES,
   JOINTS,
   BONES,
   clamp,
@@ -74,41 +85,19 @@ import {
   motionFlags,
   cautiousLegs,
   regionAt,
-  keyAt,
   applyOffsets,
   upsert,
   editCorrection,
-  angle,
-  paddleAngle,
-  emptyProject,
+  projectedAngle,
+  emptyProject, undoVideo, validDate,
   parseProject,
   mergeRanges,
   unbreak,
   type Project,
   type Point,
-  type Frame,
   type Region,
   type MotionFlag,
 } from '@/lib/motion';
-type AnalysisResult = {
-  fps: number;
-  start: number;
-  end: number;
-  frames: Frame[];
-  detected: number;
-  total: number;
-  sampleFps: number;
-  /** Cortes de câmara detetados; ausente em analisadores antigos. */
-  cuts?: [number, number][];
-};
-type JobResponse = {
-  id: string;
-  detail?: string;
-  status: string;
-  progress: number;
-  error?: string;
-  result: AnalysisResult;
-};
 type Tone = 'info' | 'ok' | 'warn' | 'busy';
 type Confirm = {
   run: () => void;
@@ -164,37 +153,26 @@ const JOINT_LIMB: Record<number, LimbName> = {
 };
 const INK = {
   target: '#ff9d4d',
-  paddle: '#ffd84d',
   before: '#9c978c',
   hollow: '#0b0b09',
   ring: '#0b0b09',
 };
-const PADDLE_POINTS: [string, string][] = [
-  ['a', 'Pagaia A'],
-  ['b', 'Pagaia B'],
-  ['r1', 'Referência 1'],
-  ['r2', 'Referência 2'],
-];
 /** As ferramentas da barra escolhem o que se arrasta por cima do vídeo. */
-const MODES: Record<EditMode, { label: string; hud: string; icon: typeof Ruler }> = {
+const MODES: Record<EditMode, { label: string; hud: string; icon: typeof Target }> = {
   correct: { label: 'Corpo', hud: 'Arrasta os pontos', icon: PersonStanding },
-  paddle: { label: 'Pagaia', hud: 'Carrega para pôr um ponto', icon: Ruler },
   target: { label: 'Editar ideal', hud: 'Arrasta o esqueleto laranja', icon: Target },
 };
 /** O que o painel à direita mostra; null fecha-o e o vídeo cresce. */
-type Panel = 'setup' | 'tool' | 'times' | '3d' | null;
+type Panel = 'review' | 'session' | 'export' | 'setup' | 'tool' | 'times' | '3d' | null;
 /** Os separadores do cabeçalho: cada um abre o seu painel, e fecha-o outra vez. */
-const VIEWS: [Exclude<Panel, 'tool' | null>, string, typeof Ruler][] = [
+const VIEWS: [Exclude<Panel, 'tool' | null>, string, typeof Target][] = [
   ['setup', 'Deteção', ScanLine],
   ['times', 'Tempos', ChartNoAxesColumn],
-  ['3d', 'Vista 3D', Rotate3d],
+  ['review', 'Revisão', ClipboardCheck],
+  ['session', 'Sessão', NotebookPen],
 ];
-const deg = (v: number | null) => (v === null ? '—' : `${v.toFixed(1)}°`);
-const pointName = (id: string) =>
-  PADDLE_POINTS.find((x) => x[0] === id.replace(/^p:/, ''))?.[1] ||
-  JOINTS[Number(id)] ||
-  id;
-const sure = (v: number) => (v < 0.5 ? 'incerto' : 'revisto');
+const deg = (v: number | null) => (v === null ? '—' : `${v.toFixed(0)}°`);
+const sure = (v: number) => (v < 0.5 ? 'incerto' : 'estimado');
 /** Nome de ficheiro seguro que não come os acentos do nome do projeto. */
 const slug = (name: string) =>
   name
@@ -286,21 +264,15 @@ export default function Studio() {
     [loop, setLoop] = useState(true);
   const time = useClock();
   const [mode, setMode] = useState<EditMode>('correct'),
-    [showRaw, setShowRaw] = useState(false),
-    [showTarget, setShowTarget] = useState(true),
-    [showPaths, setShowPaths] = useState(false),
-    [showAngles, setShowAngles] = useState(true),
     [selected, setSelected] = useState('15'),
-    [placing, setPlacing] = useState<string | null>(null),
     [keysOpen, setKeysOpen] = useState(false),
     [note, setNote] = useState<{ text: string; tone: Tone }>({
       text: '',
       tone: 'info',
     }),
+    [cue, setCue] = useState(''),
     [busy, setBusy] = useState(false),
     [progress, setProgress] = useState(0),
-    // Cancelar responde logo: o botão desliga-se até o detetor confirmar.
-    [cancelling, setCancelling] = useState(false),
     [job, setJob] = useState(''),
     [analyzer, setAnalyzer] = useState<'starting' | 'on' | 'off'>('starting'),
     [confirm, setConfirm] = useState<Confirm | null>(null),
@@ -308,6 +280,7 @@ export default function Studio() {
     [undoCount, setUndoCount] = useState(0),
     [redoCount, setRedoCount] = useState(0),
     [dirty, setDirty] = useState(false);
+  const {showRaw=false,showTarget=true,showPaths=false,showAngles=false}=p;
   const video = useRef<HTMLVideoElement>(null),
     fileInput = useRef<HTMLInputElement>(null),
     projectInput = useRef<HTMLInputElement>(null),
@@ -319,6 +292,15 @@ export default function Studio() {
     noteSeq = useRef(0),
     cancelled = useRef(false),
     dirtyRef = useRef(false);
+  const activeSession = useRef<string | undefined>(undefined);
+  const [roster, setRoster] = useState<Athlete[]>([]);
+  const [identity,setIdentity] = useState<{name:string; matches:Athlete[]; resolve:(a?:Athlete)=>void}>();
+  function resolveIdentity(a?:Athlete) {
+    identity!.resolve(a);
+    setIdentity(undefined);
+  }
+  const [pairPanel,setPairPanel] = useState<HTMLDivElement|null>(null);
+  const review = useRef<(mark: Project['events'][number]) => void>(null);
   const [relinking, setRelinking] = useState(false);
   const [selectingRegion, setSelectingRegion] = useState(false);
   const [regionDraft, setRegionDraft] = useState<Region | null>(null);
@@ -339,13 +321,23 @@ export default function Studio() {
     setSpeed(speedBefore.current);
     speedBefore.current = null;
   }
+  useEffect(() => {
+    if (reviewLoop.current) {
+      video.current?.pause();
+      endReview();
+    }
+  }, [panel]);
   const [transitionStart, setTransitionStart] = useState<number | null>(null);
   const regionStart = useRef<Point | null>(null);
   function setSrc(value: string) {
+    drawing.open(false);
+    drawing.pick('pen');
+    setCue('');
     stalls.current = 0;
     endReview();
     setTransitionStart(null);
     setVideoSrc(value);
+    setPlaying(false);
     setSelectingRegion(false);
     setRegionDraft(null);
     regionStart.current = null;
@@ -381,7 +373,7 @@ export default function Studio() {
   };
   const commit = (next: Project) => {
     saveHistory(current.current);
-    setP(next);
+    setP({...next,exported:false});
   };
   function seek(t: number) {
     endReview();
@@ -400,7 +392,7 @@ export default function Studio() {
     const prev = history.current.pop();
     if (prev) {
       future.current.push(current.current);
-      setP(prev);
+      setP(undoVideo(prev,current.current));
       setDirty(true);
     }
     setUndoCount(history.current.length);
@@ -410,7 +402,7 @@ export default function Studio() {
     const next = future.current.pop();
     if (next) {
       history.current.push(current.current);
-      setP(next);
+      setP(undoVideo(next,current.current));
       setDirty(true);
     }
     setUndoCount(history.current.length);
@@ -422,11 +414,20 @@ export default function Studio() {
       .then((x) => setAnalyzer(x.ok && x.modelReady ? 'on' : 'off'))
       .catch(() => setAnalyzer('off'));
   }
-  async function exportProject() {
-    const x = current.current;
+  async function exportProject(x = current.current) {
+    if (x.feedback?.followUp!==undefined && !validDate(x.feedback.followUp)) {
+      say('Indica uma data de revisão válida.', 'warn');
+      return false;
+    }
+    const text = JSON.stringify(x);
+    const blob = new Blob([text], { type: 'application/json' });
+    if (blob.size > PROJECT_BYTES) {
+      say('O projeto ultrapassa 192 MiB. Reduz os dados antes de guardar.', 'warn');
+      return false;
+    }
     if (desktop()) {
       try {
-        if (!await desktop()!.saveProject(JSON.stringify(x, null, 2), slug(x.name))) return false;
+        if (!await desktop()!.saveProject(text, slug(x.name), sessionStats(x))) return false;
         if (current.current === x) setDirty(false);
         say('Projeto guardado.', 'ok');
         return true;
@@ -435,9 +436,6 @@ export default function Studio() {
         return false;
       }
     }
-    const blob = new Blob([JSON.stringify(x, null, 2)], {
-      type: 'application/json',
-    });
     const url = URL.createObjectURL(blob),
       a = document.createElement('a');
     a.href = url;
@@ -445,15 +443,87 @@ export default function Studio() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     setDirty(false);
-    say('Projeto guardado. Guarda o vídeo original ao lado.', 'ok');
+    try {
+      const history = JSON.parse(localStorage.getItem('stroke:sessions') || '{}');
+      const id = JSON.stringify([x.video.name,x.video.size,x.athleteId || x.athlete,x.sessionDate]);
+      history[id] = { ...sessionStats(x), id };
+      localStorage.setItem('stroke:sessions', JSON.stringify(history));
+      say('Projeto guardado. Guarda o vídeo original ao lado.', 'ok');
+    } catch { say('Projeto exportado. Histórico local indisponível.', 'warn'); }
     return true;
+  }
+  const [preview,setPreview] = useState<HTMLCanvasElement[] | null>(null);
+  const previewDialog = useRef<HTMLDialogElement>(null);
+  const filename=slug([p.athlete?.slice(0,40),p.sessionDate,p.feedback?.priority].filter(Boolean).join('_'));
+  const language=p.feedback?.language ?? roster.find(a=>a.id===p.athleteId)?.language ?? 'pt';
+  const sheets=preview?.map((frame,index)=><ReportSheet key={index} language={language} project={p} frame={frame} index={index}/>);
+  function setCrop(index:number,crop?:number) {
+    const feedback = p.feedback!;
+    setP({...p,exported:false,feedback:index ? {...feedback,pages:feedback.pages!.map((page,i)=>i===index-1?{...page,crop}:page)} : {...feedback,crop}});
+    setDirty(true);
+  }
+  useEffect(() => { if (preview) previewDialog.current!.showModal(); },[preview]);
+  async function saveReport() {
+    if (!preview || busy) return;
+    setBusy(true);
+    try {
+      const pages = previewDialog.current!.querySelectorAll<HTMLElement>('.stroke-sheet');
+      for (const img of document.querySelectorAll<HTMLImageElement>('.stroke-sheet img')) {
+        if (!img.complete) await new Promise<void>(resolve => { img.onload = img.onerror = () => resolve(); });
+        if (!img.naturalWidth) throw Error('Não foi possível carregar a imagem do relatório.');
+      }
+      await document.fonts.ready;
+      const rules = Array.from(pages,(page,i)=>`@page moment${i} { size: 400px ${page.offsetHeight+4}px; margin: 0; }`);
+      document.querySelector('#stroke-print style')!.textContent = rules.join('\n');
+      if (!desktop()) { window.print(); return; }
+      if (!await desktop()!.saveReport(filename,pages[0].offsetHeight)) return;
+      setPreview(null);
+      const exported = {...p,feedback:{...p.feedback!,language},exported:true,shared:false};
+      if (await exportProject(exported)) {
+        setP(exported);
+        setDirty(false);
+        say('Relatório exportado e projeto guardado.', 'ok');
+      } else {
+        setP(exported);
+        setDirty(true);
+        say('PDF exportado. Falta guardar o projeto.', 'warn');
+      }
+    } catch (e) {
+      setPreview(null);
+      say(e instanceof Error ? e.message : 'Erro ao guardar o relatório.', 'warn');
+    } finally {setBusy(false);}
+  }
+  async function exportVideo(report = false) {
+    const v = video.current;
+    if (!v || !file || busy) return;
+    v.pause();
+    endReview();
+    setBusy(true);
+    setProgress(0);
+    cancelled.current = false;
+    say(report?'A preparar o plano…':'A exportar o trecho com as anotações…', 'busy');
+    try {
+      if (!(file instanceof File)) await desktop()!.verifyVideo(file.id,file.sha256);
+      const result = await exportClip(v, p.segment, cue.trim(), setProgress, cancelled, drawing.hidePose, report ? p : undefined);
+      if (cancelled.current) return hush();
+      if (result.frames) {
+        setPreview(result.frames);
+        hush();
+      } else if (result.bytes && await saveExport(result.bytes,slug(p.name) + '_trecho','mp4')) say('Vídeo exportado.', 'ok');
+      else hush();
+    } catch (e) {
+      if (cancelled.current) hush();
+      else say(e instanceof Error ? e.message : 'Não foi possível exportar o vídeo.', 'warn');
+    } finally {
+      setBusy(false);
+    }
   }
   async function pickVideo() {
     if (!desktop()) { fileInput.current?.click(); return; }
     try {
       const selected = await desktop()!.openVideo();
       if (!selected) return;
-      if (newVideo(selected)) {
+      if (await newVideo(selected)) {
         if (!relinking) await desktop()!.resetProject();
         await desktop()!.rememberVideo(selected.id);
       }
@@ -461,9 +531,31 @@ export default function Studio() {
   }
   async function importProject(f: File) {
     try {
-      if (f.size > 100 * 1024 ** 2) throw Error('Projeto com mais de 100 MB.');
-      const loaded = parseProject(JSON.parse(await f.text()));
+      if (f.size > PROJECT_BYTES) throw Error('Projeto com mais de 192 MiB.');
+      const raw = JSON.parse(await f.text());
+      const badDate = typeof raw?.feedback?.followUp==='string' && /^\d{5,}-\d\d-\d\d$/.test(raw.feedback.followUp);
+      const small = (['speed','distance'] as const).filter(k=>typeof raw?.effort?.[k]==='number' && raw.effort[k]>0 && raw.effort[k]<0.01);
+      if (badDate) delete raw.feedback.followUp;
+      for (const k of small) delete raw.effort[k];
+      const loaded = parseProject(raw);
+      const repair = badDate || small.length>0;
+      if (repair && !window.confirm('O projeto tem uma data de revisão ou medições de esforço inválidas. Abrir sem esses valores? O original só muda quando guardares.')) return;
       video.current?.pause();
+      setCue('');
+      const name = loaded.athlete?.trim() || '';
+      const list = roster.length ? roster : await desktop()?.athletes() ?? [];
+      const matches = list.filter(a=>a.id===loaded.athleteId || a.name.toLocaleLowerCase()===name.toLocaleLowerCase());
+      const conflict = (!!name && !loaded.athleteId) ||
+        (matches.length > 0 && !matches.some(a=>a.id===loaded.athleteId && a.name===name));
+      if (repair || !loaded.video.sha256) loaded.exported = false;
+      if (conflict) {
+        const chosen = await new Promise<Athlete | undefined>(resolve=>setIdentity({name,matches,resolve}));
+        if (!chosen) return;
+        loaded.athleteId = chosen.id;
+        loaded.athlete = chosen.name;
+        loaded.exported = false;
+        if (!list.some(a=>a.id===chosen.id)) setRoster([...list,chosen]);
+      }
       setP(loaded);
       setFile(null);
       setSrc('');
@@ -473,9 +565,9 @@ export default function Studio() {
       future.current = [];
       setUndoCount(0);
       setRedoCount(0);
-      setDirty(false);
+      setDirty(conflict || repair);
       setMode('correct');
-      setPanel(loaded.frames.length ? null : 'setup');
+      setPanel(loaded.practiceId ? 'review' : loaded.frames.length ? null : 'setup');
       say(`Projeto aberto. Escolhe o ficheiro ${loaded.video.name}.`, 'info');
       return loaded;
     } catch (e) {
@@ -485,18 +577,18 @@ export default function Studio() {
   async function loadDesktopProject(entry: DesktopProject, recovered = false) {
     const loaded = await importProject(new File([entry.text], 'project.stroke.json'));
     if (!loaded) return;
-    const selected = await desktop()!.adoptProject(entry.id);
-    if (selected && selected.name === loaded.video.name && selected.size === loaded.video.size) {
-      setFile(selected); setSrc(selected.url);
-    }
+    const selected = await desktop()!.adoptProject(entry.id,loaded.video.sha256);
+    activeSession.current = entry.sessionId;
+    if (selected && loaded.video.sha256 && !await newVideo(selected,loaded)) return;
     if (recovered) { setDirty(true); say('Trabalho recuperado. Guarda o projeto para conservar as alterações.', 'ok'); }
   }
-  async function pickProject() {
+  async function pickProject(id?: string) {
     if (!desktop()) { projectInput.current?.click(); return; }
     try {
-      const entry = await desktop()!.openProject();
+      const entry = await desktop()!.openProject(id);
       if (entry) await loadDesktopProject(entry);
-    } catch (e) { say(e instanceof Error ? e.message : 'Não foi possível abrir o projeto.', 'warn'); }
+    } catch (e) { say(id ? 'Sessão indisponível. Usa Abrir projeto para localizar o ficheiro.' :
+      e instanceof Error ? e.message : 'Não foi possível abrir o projeto.', 'warn'); }
   }
   function askConfirm(c: Confirm) {
     setConfirm(c);
@@ -516,7 +608,8 @@ export default function Studio() {
   }
   function openVideo() {
     if (relinking) {
-      void pickVideo();
+      if (p.video.sha256) void pickVideo();
+      else askConfirm({title:'Confirmar gravação original',body:'Este projeto antigo não permite verificar o conteúdo do vídeo. Usa apenas a gravação original para manter a deteção e as anotações.', action:'Selecionar gravação original',danger:false,offerSave:false,run:()=>void pickVideo()});
       return;
     }
     ask(
@@ -534,7 +627,7 @@ export default function Studio() {
       'Descartar e abrir',
     );
   }
-  function newVideo(f: File | DesktopVideo) {
+  async function newVideo(f: File | DesktopVideo, project = relinking ? p : null) {
     if (f.size > 1024 ** 3) {
       say(
         `Ficheiro com ${(f.size / 1024 ** 3).toFixed(1)} GB. O limite é 1 GB.`,
@@ -542,20 +635,29 @@ export default function Studio() {
       );
       return false;
     }
-    if (relinking && (f.name !== p.video.name || f.size !== p.video.size)) {
-      say(`Este projeto precisa do ficheiro ${p.video.name}.`, 'warn');
-      return false;
+    const sha256 = await videoHash(f);
+    if (project) {
+      const expected = project.video;
+      if (expected.sha256 ? sha256 !== expected.sha256 : f.name !== expected.name || f.size !== expected.size) {
+        setP(x => ({...x,exported:false}));
+        say(`Vídeo diferente. Escolhe o original ${expected.name} ou importa o novo vídeo noutra sessão.`, 'warn');
+        return false;
+      }
     }
     video.current?.pause();
-    setSrc(f instanceof File ? URL.createObjectURL(f) : f.url);
+    const url = await playbackUrl(f);
+    if (project) pendingVideo.current = {sha256,name:f.name};
+    setSrc(url);
     setFile(f);
     clock.set(0);
-    setPlacing(null);
-    if (!relinking) {
+    if (!project) {
       setP({
         ...emptyProject(),
+        athlete: roster.find(a=>a.id===p.athleteId)?.name, athleteId:p.athleteId,
+        effort:{boat:roster.find(a=>a.id===p.athleteId)?.boat},
+        sessionDate: new Date().toLocaleDateString('sv-SE'),
         name: f.name.replace(/\.[^.]+$/, ''),
-        video: { ...emptyProject().video, name: f.name, size: f.size },
+        video: { ...emptyProject().video, sha256, name: f.name, size: f.size },
       });
       history.current = [];
       future.current = [];
@@ -568,14 +670,15 @@ export default function Studio() {
     }
     return true;
   }
-  function replayStroke(a: number, b: number) {
+  function replayStroke(a: number, b: number, pausedAt?: number) {
     if (!video.current || !src || busy || b <= a) return;
     const before = speedBefore.current ?? speed;
-    seek(a);
+    seek(pausedAt ?? a);
     reviewLoop.current = [a, b];
     speedBefore.current = before;
     setSpeed('0.25');
     video.current.playbackRate = .25;
+    if (pausedAt!==undefined) return;
     void video.current.play().catch((error: unknown) => {
       if (!(error instanceof DOMException && error.name === 'AbortError'))
         say('Não foi possível reproduzir o vídeo.', 'warn');
@@ -612,10 +715,11 @@ export default function Studio() {
     window.addEventListener('beforeunload', fn);
     return () => window.removeEventListener('beforeunload', fn);
   }, []);
+  const recoverProject = useEffectEvent((entry: DesktopProject)=>loadDesktopProject(entry,true));
   useEffect(() => {
     if (!desktop()) return;
     void desktop()!.recover().then(async entry => {
-      if (entry) await loadDesktopProject(entry, true);
+      if (entry) await recoverProject(entry);
     }).catch(e => say(`Não foi possível recuperar: ${String(e)}`, 'warn'))
       .finally(() => setDesktopReady(true));
   }, []);
@@ -694,7 +798,7 @@ export default function Studio() {
     return () => cancelAnimationFrame(handle);
   }, [loop]);
   const keyboardEvent = useEffectEvent((e: KeyboardEvent) => {
-    if (editorKeysBlocked(e)) return;
+    if (!p.video.name || editorKeysBlocked(e)) return;
     const el = e.target as HTMLElement;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 's') {
@@ -703,11 +807,6 @@ export default function Studio() {
       return;
     }
     if (e.key === 'Escape') {
-      if (selectingRegion) {
-        toggleRegion();
-        return;
-      }
-      setPlacing(null);
       hush();
       if (present) togglePresent();
       return;
@@ -735,13 +834,13 @@ export default function Studio() {
       togglePresent();
       return;
     }
-    if (e.key.toLowerCase() === 'g' && src && !drawing.on) {
+    if (e.key.toLowerCase() === 'g' && src && !drawing.on && !present) {
       selectMode(mode === 'target' ? 'correct' : 'target');
       return;
     }
     // I e O, como nos editores de vídeo: o trecho começa ou acaba aqui.
     const k = e.key.toLowerCase();
-    if ((k === 'i' || k === 'o') && src && !drawing.on) {
+    if ((k === 'i' || k === 'o') && src && !drawing.on && !present) {
       const t = clock.get(), edge = k === 'i' ? 'in' : 'out';
       if (edge === 'in' ? t < seg[1] - 0.1 : t > seg[0] + 0.1)
         commit(setSegment(edge, t, current.current));
@@ -829,24 +928,27 @@ export default function Studio() {
     } catch {}
     return () => lifecycle.abort();
   }, []);
+  const pendingVideo = useRef<{sha256:string;name:string} | null>(null);
   function metadata() {
     const v = video.current;
     if (!v) return;
     if (relinking) {
       if (
         Math.abs(v.duration - p.video.duration) > 0.2 ||
-        v.videoWidth !== p.video.width ||
-        v.videoHeight !== p.video.height
+        (p.video.sha256 && (v.videoWidth !== p.video.width || v.videoHeight !== p.video.height))
       ) {
         setSrc('');
         setFile(null);
         say('Tamanho ou duração diferentes do vídeo original.', 'warn');
         return;
       }
+      if (!p.video.sha256 || p.video.name !== pendingVideo.current?.name) setDirty(true);
+      const linked = {...p.video,...pendingVideo.current,width:v.videoWidth,height:v.videoHeight};
+      setP(x=>({...x,video:linked}));
       setRelinking(false);
       v.currentTime = p.segment[0];
       clock.set(p.segment[0]);
-      say('Vídeo ligado. Edições recuperadas.', 'ok');
+      hush();
       return;
     }
     setP((x) => ({
@@ -860,7 +962,71 @@ export default function Studio() {
       segment: [0, Math.min(20, v.duration)],
     }));
   }
+  const [practice,setPractice] = useState<Practice | null>();
+  const [processing,setProcessing] = useState(false);
+  const stopQueue = useRef(false);
+  useEffect(() => {
+    void desktop()?.practice().then(setPractice).catch(()=>say('Não foi possível recuperar a fila.', 'warn'));
+  },[]);
+  useEffect(() => {
+    if (practice !== undefined) void desktop()?.savePractice(practice,processing)
+      .catch(()=>say('Não foi possível guardar a fila. Mantém a aplicação aberta.', 'warn'));
+  },[practice,processing]);
+  async function runBatch(batch:Practice, only?:string) {
+    setPractice({...batch, started:true});
+    stopQueue.current = false;
+    setProcessing(true);
+    for (const clip of batch.clips) {
+      const file = clip.file;
+      if (clip.sessionId || !file.url || (only && clip.id!==only)) continue;
+      const update = (status:string,sessionId?:string) => setPractice(prev=>prev && ({...prev,
+        clips:prev.clips.map(row=>row.id===clip.id ? {...row,status,sessionId} : row)}));
+      if (stopQueue.current) {update('Cancelado'); continue;}
+      try {
+        update('A preparar…');
+        const video = document.createElement('video');
+        const duration = await new Promise<number>((resolve,reject) => {
+          video.onloadedmetadata = () => resolve(video.duration);
+          video.onerror = () => reject(Error('Formato incompatível'));
+          video.preload = 'metadata';
+          video.src = file.url;
+        });
+        const {videoWidth:width,videoHeight:height} = video;
+        video.removeAttribute('src');
+        video.load();
+        if (clip.start >= duration) throw Error('Início fora do vídeo');
+        const project:Project = {...emptyProject(),practice:batch.name.trim(),practiceId:batch.id,clipId:clip.id,
+          sessionDate:batch.date,athlete:clip.athlete,athleteId:clip.athleteId,
+          effort:{boat:roster.find(a=>a.id===clip.athleteId)?.boat,...batch.effort},
+          name:file.name.replace(/\.[^.]+$/, ''),segment:[clip.start,Math.min(duration,clip.start+20)]};
+        if (stopQueue.current) {update('Cancelado'); continue;}
+        const result = await detect(file,project,stopQueue,n=>update(n+'%'),()=>update('A detetar…'));
+        if (!result || stopQueue.current) {update('Cancelado'); continue;}
+        const {fps,frames,cuts} = result;
+        project.video = {width,height,fps,duration,name:file.name,size:file.size,sha256:file.sha256};
+        project.frames = frames;
+        project.transitions = cuts;
+        parseProject(project);
+        const saved = await desktop()!.saveBatch(JSON.stringify(project),file.id,sessionStats(project));
+        update('Processado',saved.id);
+      } catch (e) {update(e instanceof Error ? e.message : 'Erro na deteção');}
+    }
+    setProcessing(false);
+  }
+  async function nextReview() {
+    setBusy(true);
+    try {
+      if (dirty && !await exportProject()) return;
+      const list = (await loadSessions()).reverse().filter(s=>s.practiceId===p.practiceId);
+      const index = list.findIndex(s=>activeSession.current ? s.id===activeSession.current : s.clipId===p.clipId);
+      const next = [...list.slice(index+1),...list.slice(0,index)].find(s=>s.state!=='Exportado');
+      if (next) await pickProject(next.id);
+      else say(processing ? 'A aguardar a próxima deteção.' : 'Sem mais relatórios pendentes neste treino.');
+    } catch {say('Não foi possível ler o treino.', 'warn');}
+    finally {setBusy(false);}
+  }
   async function analyze() {
+    if (processing) return say('Aguarda o fim das deteções do treino.');
     if (!file || busy || selectingRegion) return;
     video.current?.pause();
     endReview();
@@ -868,91 +1034,62 @@ export default function Studio() {
     setProgress(0);
     cancelled.current = false;
     say('A preparar o vídeo…', 'busy');
-    let id = '';
     try {
-      const form = new FormData();
-      form.append('file', file instanceof File ? file : await desktopVideoFile(file));
-      form.append('start', String(p.segment[0]));
-      form.append('end', String(p.segment[1]));
-      form.append('quality', p.analysisQuality || 'standard');
-      form.append('transitions', JSON.stringify(p.transitions || []));
-      if (p.athleteRegion) form.append('region', JSON.stringify(p.athleteRegion));
-      if (p.athleteRegion && p.followAthlete) form.append('follow', 'true');
-      const response = await analyzerFetch('/analyze', {
-        method: 'POST',
-        body: form,
+      const r = await detect(file, p, cancelled, setProgress, id => {
+        setJob(id);
+        setAnalyzer('on');
+        say('À procura do atleta…', 'busy');
       });
-      const data = (await response.json()) as JobResponse;
-      if (!response.ok) throw analyzerError(data.detail);
-      id = data.id;
-      setJob(id);
-      setAnalyzer('on');
-      say('À procura do atleta…', 'busy');
-      while (true) {
-        if (cancelled.current)
-          await analyzerFetch(`/jobs/${id}`, { method: 'DELETE' });
-        const response = await analyzerFetch(`/jobs/${id}`);
-        const data = (await response.json()) as JobResponse;
-        if (!response.ok) throw analyzerError(data.detail);
-        setProgress(data.progress);
-        if (data.status === 'error') throw analyzerError(data.error);
-        if (data.status === 'cancelled') {
-          say('Deteção cancelada.', 'info');
-          break;
-        }
-        if (data.status === 'done') {
-          if (cancelled.current) {
-            say('Deteção cancelada.', 'info');
-            break;
-          }
-          const r = data.result;
-          const old = current.current;
-          // Cortes de câmara encontrados pelo analisador passam a transições
-          // no mesmo passo, para um só Ctrl+Z desfazer tudo. Os que o
-          // treinador já tirou não voltam.
-          const rejected = old.rejectedCuts || [];
-          const cuts = (r.cuts || []).filter(
-            ([a, b]) => !rejected.some(([c, d]) => a <= d && b >= c),
-          );
-          const transitions = mergeRanges(old.transitions || [], cuts);
-          const fits = transitions.length <= 100;
-          commit({
-            ...old,
-            ...(cuts.length && fits ? { transitions } : {}),
-            version: 2,
-            video: { ...old.video, fps: r.fps },
-            frames: [
-              ...old.frames.filter((f) => f.t < r.start || f.t > r.end),
-              ...unbreak(r.frames, rejected),
-            ].sort((a, b) => a.t - b.t),
-            corrections: old.corrections.filter(
-              (k) => k.t < r.start || k.t > r.end,
-            ),
-            target: old.target.filter((k) => k.t < r.start || k.t > r.end),
-          });
-          const firstMoment = r.start;
-          if (video.current) video.current.currentTime = firstMoment;
-          clock.set(firstMoment);
-          // A preparação já não é precisa: o painel fecha e o vídeo cresce.
-          setPanel((x) => (x === 'setup' ? null : x));
-          const n = cuts.length;
-          const found = r.detected > r.total * 0.6;
-          say(
-            !found
-              ? `Deteção pronta. Só encontrei o atleta em ${Math.round((r.detected / r.total) * 100)}% dos fotogramas: escolhe a área do atleta ou a deteção detalhada e volta a detetar.`
-              : !n
-              ? 'Deteção pronta. Podes rever o movimento e marcar as entradas e saídas no vídeo.'
-              : !fits
-                ? `Deteção pronta. Encontrei ${n} ${n === 1 ? 'corte' : 'cortes'} de câmara, mas já não cabem mais transições.`
-                : n === 1
-                  ? 'Deteção pronta. Encontrei 1 corte de câmara e marquei-o como transição.'
-                  : `Deteção pronta. Encontrei ${n} cortes de câmara e marquei-os como transições.`,
-            found ? 'ok' : 'warn',
-          );
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 650));
+      if (!r) {
+        say('Deteção cancelada.', 'info');
+        return;
       }
+      const old = current.current;
+      // Cortes de câmara encontrados pelo analisador passam a transições
+      // no mesmo passo, para um só Ctrl+Z desfazer tudo. Os que o
+      // treinador já tirou não voltam.
+      const rejected = old.rejectedCuts || [];
+      const cuts = (r.cuts || []).filter(
+        ([a, b]) => !rejected.some(([c, d]) => a <= d && b >= c),
+      );
+      const transitions = mergeRanges(old.transitions || [], cuts);
+      const fits = transitions.length <= 100;
+      const frames = [
+        ...old.frames.filter((f) => f.t < r.start || f.t > r.end),
+        ...unbreak(r.frames, rejected),
+      ].sort((a, b) => a.t - b.t);
+      if (frames.length > MAX_FRAMES)
+        throw Error('A deteção ultrapassa 20 000 fotogramas. Escolhe um trecho mais curto ou inicia outro projeto.');
+      const updated: Project = {
+        ...old,
+        ...(cuts.length && fits ? { transitions } : {}),
+        version: 2,
+        video: { ...old.video, fps: r.fps },
+        frames,
+        corrections: old.corrections.filter(
+          (k) => k.t < r.start || k.t > r.end,
+        ),
+        target: old.target.filter((k) => k.t < r.start || k.t > r.end),
+      };
+      if (new Blob([JSON.stringify(updated)]).size > PROJECT_BYTES)
+        throw Error('A deteção ultrapassa 192 MiB. Escolhe um trecho mais curto ou inicia outro projeto.');
+      commit(updated);
+      const firstMoment = r.start;
+      if (video.current) video.current.currentTime = firstMoment;
+      clock.set(firstMoment);
+      // A preparação já não é precisa: o painel fecha e o vídeo cresce.
+      setPanel((x) => (x === 'setup' ? null : x));
+      const n = cuts.length;
+      say(
+        !n
+          ? 'Deteção pronta. Podes rever o movimento e marcar as entradas e saídas no vídeo.'
+          : !fits
+            ? `Deteção pronta. Encontrei ${n} ${n === 1 ? 'corte' : 'cortes'} de câmara, mas já não cabem mais transições.`
+            : n === 1
+              ? 'Deteção pronta. Encontrei 1 corte de câmara e marquei-o como transição.'
+              : `Deteção pronta. Encontrei ${n} cortes de câmara e marquei-os como transições.`,
+        r.detected > r.total * 0.6 ? 'ok' : 'warn',
+      );
     } catch (e) {
       checkHealth();
       // Sem rede (TypeError) ou sem resposta do detetor (corpo vazio, SyntaxError).
@@ -964,7 +1101,6 @@ export default function Studio() {
       );
     } finally {
       setBusy(false);
-      setCancelling(false);
       setJob('');
     }
   }
@@ -986,11 +1122,6 @@ export default function Studio() {
     [p.frames,p.video.width,p.video.height]);
   const followedFrame = !selectingRegion && p.followAthlete && p.athleteRegion && inSegment
     ? regionAt(p.frames, time) : undefined;
-  /**
-   * Uma colocação a meio não faz sentido fora do trecho nem durante a análise,
-   * por isso deixa de aparecer sozinha em vez de ficar presa no ecrã.
-   */
-  const placingNow = placing && !busy && inSegment ? placing : null;
   const raw = useMemo(
     () => (inSegment ? poseAt(p.frames, time) : null),
     [p.frames, time, inSegment],
@@ -1007,21 +1138,9 @@ export default function Studio() {
   const reviewedTarget = cautiousLegs(target, reviewFlags, time);
   const drawing = useDrawing({ project: p, current, commit, time, playing,
     pose: reviewedPose, enabled: !!src && !busy, askConfirm, say });
-  const paddle = useMemo(() => keyAt(p.paddle, time, false), [p.paddle, time]);
-  const targetPaddle = useMemo(() => {
-    const delta = keyAt(p.targetPaddle, time);
-    return Object.fromEntries(
-      Object.entries(paddle).map(([id, pt]) => [
-        id,
-        delta[id]
-          ? { ...pt, x: pt.x + delta[id].x, y: pt.y + delta[id].y }
-          : pt,
-      ]),
-    );
-  }, [paddle, p.targetPaddle, time]);
   const w = p.video.width,
     h = p.video.height;
-  const tracked = p.frames.length > 0;
+  const tracked = useMemo(()=>p.frames.some(f=>f.points),[p.frames]);
   const duration = Math.max(0.01, p.video.duration);
   const segmentLength = p.segment[1] - p.segment[0];
   const bands = useMemo(() => {
@@ -1058,22 +1177,6 @@ export default function Studio() {
   }
   function updatePoint(id: string, pt: Point, before: Project) {
     const t = clock.get();
-    if (mode === 'paddle') {
-      return { ...before, paddle: upsert(before.paddle, t, id, pt) };
-    }
-    if (mode === 'target' && id.startsWith('p:')) {
-      const key = id.slice(2),
-        base = keyAt(before.paddle, t, false)[key];
-      if (!base) return before;
-      return {
-        ...before,
-        targetPaddle: upsert(before.targetPaddle, t, key, {
-          x: pt.x - base.x,
-          y: pt.y - base.y,
-          v: 1,
-        }),
-      };
-    }
     const base =
       mode === 'target'
         ? applyOffsets(poseAt(before.frames, t), before.corrections, t)
@@ -1107,17 +1210,11 @@ export default function Studio() {
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
-    if (placingNow) {
-      commit(updatePoint(placingNow, pt, current.current));
-      say(`${pointName(placingNow)} colocado.`, 'ok');
-      setPlacing(null);
-      return;
-    }
     const id = (e.target as SVGElement).getAttribute('data-point');
     if (!id) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     drag.current = { id, before: current.current };
-    if (!id.startsWith('p:') && JOINTS[Number(id)]) setSelected(id);
+    if (JOINTS[Number(id)]) setSelected(id);
   }
   function move(e: React.PointerEvent<SVGSVGElement>) {
     if (regionStart.current) {
@@ -1128,7 +1225,7 @@ export default function Studio() {
     }
     if (drag.current)
       setP(
-        updatePoint(drag.current.id, pointFromEvent(e), drag.current.before),
+        {...updatePoint(drag.current.id, pointFromEvent(e), drag.current.before),exported:false},
       );
   }
   function up(e: React.PointerEvent<SVGSVGElement>) {
@@ -1152,7 +1249,7 @@ export default function Studio() {
   }
   function setSegment(edge: 'in' | 'out', t: number, keep: Project): Project {
     return {
-      ...keep,
+      ...keep, exported:false, feedback:keep.feedback?.manual ? {...keep.feedback,manual:false} : keep.feedback,
       segment: (edge === 'in'
         ? [clamp(t, 0, keep.segment[1] - 0.1), keep.segment[1]]
         : [keep.segment[0], clamp(t, keep.segment[0] + 0.1, duration)]) as [
@@ -1175,25 +1272,21 @@ export default function Studio() {
       saveHistory(before);
   }
   /** Corpo não tem propriedades: escolhê-lo deixa o painel como está. */
-  function selectMode(next: EditMode, toggle = false) {
-    // Uma ferramenta de cada vez: escolher Corpo, Pagaia ou Ideal fecha o desenho.
-    if (drawing.on) {
-      drawing.open(false);
-      toggle = false;
-    }
+  function selectMode(next: EditMode) {
+    // Uma ferramenta de cada vez: escolher Corpo ou Ideal fecha o desenho.
+    if (drawing.on) drawing.open(false);
     setMode(next);
-    setPlacing(null);
-    if (next === 'target') setShowTarget(true);
-    if (next !== 'correct')
-      setPanel((x) => (toggle && x === 'tool' && mode === next ? null : 'tool'));
-    else setPanel((x) => (x === 'tool' ? null : x));
+    setSelectingRegion(false);
+    if (next === 'target') {
+      if (!p.showPose || !showTarget) commit({...p,showPose:true,showTarget:true});
+      setPanel('tool');
+    } else setPanel(x => x === 'tool' ? null : x);
   }
-  /** Desenhar é a quarta ferramenta: a paleta flutua no vídeo, sem painel. */
+  /** A paleta de desenho flutua no vídeo, sem painel. */
   function toggleDrawing() {
     const next = !drawing.on;
     drawing.open(next);
     if (next) {
-      setPlacing(null);
       setPanel((x) => (x === 'tool' ? null : x));
     }
   }
@@ -1207,6 +1300,9 @@ export default function Studio() {
     if (!next && doc.fullscreenElement) void doc.exitFullscreen?.().catch(() => {});
   }
   function openView(next: Panel) {
+    if (drawing.on) drawing.open(false);
+    if (next==='review' && panel!=='review' && (time<p.segment[0] || time>=p.segment[1])) seek(p.segment[0]);
+    setSelectingRegion(false);
     setPanel((x) => (x === next ? null : next));
   }
   function markTransition() {
@@ -1234,40 +1330,34 @@ export default function Studio() {
   }
   function cancelJob() {
     cancelled.current = true;
-    setCancelling(true);
     if (job)
       void analyzerFetch(`/jobs/${job}`, { method: 'DELETE' }).catch(() => {});
   }
   const metrics = [
     [
       'Cotovelo esq.', LIMB.armL,
-      angle(corrected?.[11], corrected?.[13], corrected?.[15], w, h),
-      angle(target?.[11], target?.[13], target?.[15], w, h),
+      projectedAngle(corrected, 11, w, h),
+      projectedAngle(target, 11, w, h),
     ],
     [
       'Cotovelo dir.', LIMB.armR,
-      angle(corrected?.[12], corrected?.[14], corrected?.[16], w, h),
-      angle(target?.[12], target?.[14], target?.[16], w, h),
+      projectedAngle(corrected, 12, w, h),
+      projectedAngle(target, 12, w, h),
     ],
     [
       'Joelho esq.', LIMB.legL,
-      angle(reviewedPose?.[23], reviewedPose?.[25], reviewedPose?.[27], w, h),
-      angle(reviewedTarget?.[23], reviewedTarget?.[25], reviewedTarget?.[27], w, h),
+      projectedAngle(reviewedPose, 23, w, h),
+      projectedAngle(reviewedTarget, 23, w, h),
     ],
     [
       'Joelho dir.', LIMB.legR,
-      angle(reviewedPose?.[24], reviewedPose?.[26], reviewedPose?.[28], w, h),
-      angle(reviewedTarget?.[24], reviewedTarget?.[26], reviewedTarget?.[28], w, h),
-    ],
-    [
-      'Pagaia', INK.paddle,
-      paddleAngle(paddle, w, h),
-      paddleAngle(targetPaddle, w, h),
+      projectedAngle(reviewedPose, 24, w, h),
+      projectedAngle(reviewedTarget, 24, w, h),
     ],
   ] as [string, string, number | null, number | null][];
   /** O rasto de cada pulso leva a cor do braço a que pertence. */
   const paths = useMemo(() => {
-    if (!showPaths) return [];
+    if (!p.showPose || !showPaths) return [];
     return [15, 16].flatMap((id) => {
       const chunks: string[] = [''];
       const end = Math.min(time, p.segment[1]);
@@ -1278,7 +1368,7 @@ export default function Studio() {
       ) {
         const f = p.frames[i];
         const pt = applyOffsets(f.points, p.corrections, f.t)?.[id];
-        if (!pt || pt.v < 0.5) {
+        if (!pt || pt.v < 0.5 || f.breakBefore || f.transition) {
           if (chunks[chunks.length - 1]) chunks.push('');
           continue;
         }
@@ -1288,8 +1378,7 @@ export default function Studio() {
         .filter(Boolean)
         .map((points) => ({ points, ink: LIMB[JOINT_LIMB[id]] }));
     });
-  }, [showPaths, p.frames, p.corrections, time, p.segment, w, h]);
-  const paddleKeyHere = p.paddle.some((k) => Math.abs(k.t - time) < 0.04);
+  }, [showPaths, p.showPose, p.frames, p.corrections, time, p.segment, w, h]);
   /** `tint` a null pinta cada membro da sua cor; senão a camada é toda igual. */
   function skeleton(
     points: Point[] | null,
@@ -1297,13 +1386,13 @@ export default function Studio() {
     interactive: boolean,
     dashed = false,
   ) {
-    if (!points) return null;
+    if (!points || !p.showPose) return null;
     return (
       <g
         pointerEvents={interactive ? undefined : 'none'}
         opacity={dashed ? 0.45 : 1}
       >
-        {BONES.map(([a, b]) => (
+        {BONES.filter(([a,b])=>Math.min(points[a].v,points[b].v)>=.5).map(([a, b]) => (
           <line
             key={`${a}-${b}`}
             x1={points[a].x * w}
@@ -1322,8 +1411,9 @@ export default function Studio() {
         ))}
         {Object.keys(JOINTS).map((id) => {
           const pt = points[Number(id)];
+          if (pt.v<.5) return null;
           const ink = tint ?? LIMB[JOINT_LIMB[Number(id)]];
-          const picked = selected === id && interactive;
+          const picked = !busy && selected === id && interactive;
           return (
             <circle
               key={id}
@@ -1346,63 +1436,6 @@ export default function Studio() {
       </g>
     );
   }
-  function paddleDrawing(
-    pts: Record<string, Point>,
-    color: string,
-    targetLayer = false,
-  ) {
-    return (
-      <g
-        pointerEvents={
-          (mode === 'paddle' && !targetLayer) ||
-          (mode === 'target' && targetLayer)
-            ? undefined
-            : 'none'
-        }
-        stroke={color}
-        fill={color}
-      >
-        {[
-          ['a', 'b'],
-          ['r1', 'r2'],
-        ].map(([a, b]) =>
-          pts[a] && pts[b] ? (
-            <line
-              key={a}
-              x1={pts[a].x * w}
-              y1={pts[a].y * h}
-              x2={pts[b].x * w}
-              y2={pts[b].y * h}
-              strokeWidth={a === 'a' ? 3 : 1.5}
-              strokeDasharray={a === 'r1' ? '6 4' : undefined}
-              vectorEffect="non-scaling-stroke"
-            />
-          ) : null,
-        )}
-        {Object.entries(pts).map(([id, pt]) => (
-          <circle
-            key={id}
-            data-point={
-              mode === 'paddle' && !targetLayer
-                ? id
-                : mode === 'target' && targetLayer
-                  ? `p:${id}`
-                  : undefined
-            }
-            cx={pt.x * w}
-            cy={pt.y * h}
-            r={w * 0.008}
-            stroke={INK.ring}
-            strokeWidth={1.5}
-            vectorEffect="non-scaling-stroke"
-            className="handle"
-          >
-            <title>{pointName(id)}</title>
-          </circle>
-        ))}
-      </g>
-    );
-  }
   const ready = !!src && !busy;
   /** Ferramenta sem propriedades (Corpo) não abre painel nenhum. */
   const inspector: Panel =
@@ -1411,6 +1444,9 @@ export default function Studio() {
     setup: 'Deteção',
     tool: MODES[mode].label,
     times: 'Tempos',
+    review: 'Revisão',
+    session: 'Sessão',
+    export: 'Exportar vídeo',
     '3d': 'Vista 3D',
   };
   const stable = useStable({
@@ -1420,6 +1456,7 @@ export default function Studio() {
     togglePresent,
     toggleIdeal: () => selectMode(mode === 'target' && !drawing.on ? 'correct' : 'target'),
     toggleDrawing,
+    setLayer:(key:'showPose'|'showRaw'|'showPaths'|'showTarget'|'showAngles',value:boolean)=>commit({...current.current,[key]:value}),
     replay: replayStroke,
     dragSegment,
     endSegmentEdit,
@@ -1433,8 +1470,7 @@ export default function Studio() {
     },
     onKey: (m: EditMode, t: number) => {
       seek(t);
-      // A pagaia já não tem ferramenta: os pontos editados só se mostram.
-      if (m !== 'paddle' && m !== mode) selectMode(m);
+      selectMode(m);
     },
   });
   const transport = useMemo(() => (
@@ -1490,27 +1526,33 @@ export default function Studio() {
           Repetir
         </Toggle>
       </div>
-      <fieldset className="layers">
+      <button className="layer-switch" popoverTarget="video-layers" title="Camadas no vídeo">
+        <Layers size={15}/>Camadas
+      </button>
+      <fieldset id="video-layers" popover="auto" className="layers">
         <legend className="sr-only">Camadas no vídeo</legend>
-        <Toggle checked={showRaw} onChange={setShowRaw}>
+        <Toggle checked={!!p.showPose} disabled={busy || !src} onChange={value=>stable.setLayer('showPose',value)}>
+          Corpo
+        </Toggle>
+        <Toggle disabled={!p.showPose} checked={showRaw} onChange={value=>stable.setLayer('showRaw',value)}>
           <i className="sw" style={{ background: INK.before }} />
           Original
         </Toggle>
         <Toggle
           checked={showTarget}
-          onChange={setShowTarget}
-          disabled={!p.targetEnabled}
+          onChange={value=>stable.setLayer('showTarget',value)}
+          disabled={!p.targetEnabled || !p.showPose}
           title={p.targetEnabled ? undefined : 'Cria primeiro o movimento ideal (Editar ideal)'}
         >
           <i className="sw" style={{ background: INK.target }} />
           Ideal
         </Toggle>
-        <Toggle checked={showPaths} onChange={setShowPaths}>
+        <Toggle disabled={!p.showPose} checked={showPaths} onChange={value=>stable.setLayer('showPaths',value)}>
           <i className="sw trail" />
           Rasto
         </Toggle>
-        <Toggle checked={showAngles} onChange={setShowAngles}>
-          Ângulos
+        <Toggle disabled={!p.showPose} checked={showAngles} onChange={value=>stable.setLayer('showAngles',value)}>
+          Ângulos 2D
         </Toggle>
       </fieldset>
       <button
@@ -1555,31 +1597,69 @@ export default function Studio() {
       </button>
     </>
   ), [ready, playing, speed, loop, showRaw, showTarget, showPaths, showAngles, present, src,
-    busy, mode, drawing.on, p.targetEnabled, p.video.fps, p.video.duration, stable]);
+    busy, mode, drawing.on, p.showPose, p.targetEnabled, p.video.fps, p.video.duration, stable]);
   return (
     <main
-      className="studio"
+      className={p.video.name ? 'studio' : undefined}
       data-video={src ? 'loaded' : undefined}
+      data-times={inspector==='times' || undefined}
+      data-review={inspector==='review' || undefined}
       data-present={(present && !!src) || undefined}
     >
+      <input
+        ref={fileInput}
+        type="file"
+        accept="video/*"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void newVideo(f).catch(()=>say('Não foi possível abrir o vídeo.', 'warn'));
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={projectInput}
+        type="file"
+        accept=".json"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void importProject(f);
+          e.target.value = '';
+        }}
+      />
+      {!p.video.name ? <Library athlete={p.athleteId || ''} select={athleteId => setP({...p, athleteId, athlete:roster.find(a=>a.id===athleteId)?.name})}
+        practice={practice} processing={processing} runBatch={runBatch} setPractice={setPractice}
+        stop={() => { stopQueue.current = true; }}
+        roster={roster} setRoster={setRoster} open={pickProject} importVideo={openVideo}
+        clearWarning={hush} warning={note.tone === 'warn' ? note.text : ''}/> : <>
       <header className="topbar">
+        <button disabled={busy} onClick={() => {
+          video.current?.pause();
+          ask(() => {
+            setP(emptyProject());
+            setSrc('');
+            setFile(null);
+            setRelinking(false);
+            setDirty(false);
+            hush();
+            void desktop()?.snapshot(JSON.stringify(emptyProject()), false);
+          }, 'Voltar aos atletas?', 'Esta sessão tem alterações por guardar.', 'Descartar e voltar');
+        }}><Users size={16}/>Atletas</button>
         <div className="file">
           <strong
             className="filename"
             data-empty={!p.video.name || undefined}
             title={p.video.name || undefined}
           >
-            {p.video.name || 'Sem vídeo'}
+            {[p.athlete,p.video.name].filter(Boolean).join(' · ')}
           </strong>
           {src && (
             <small>
               {w} × {h} · {fmt(p.video.duration)}
             </small>
           )}
-          <button disabled={busy} title={videoAction} onClick={openVideo}>
-            <Upload size={14} />
-            {videoAction}
-          </button>
+
         </div>
         <div className="header-actions">
           {analyzer === 'off' && (
@@ -1614,6 +1694,7 @@ export default function Studio() {
             {VIEWS.map(([key, label, Icon]) => (
               <button
                 key={key}
+                disabled={busy}
                 aria-pressed={inspector === key}
                 // Um ponto simples, não uma cor: este vídeo ainda precisa da primeira deteção.
                 data-attention={(key === 'setup' && !!src && !tracked && !busy) || undefined}
@@ -1625,13 +1706,13 @@ export default function Studio() {
               </button>
             ))}
           </nav>
-          <button disabled={busy} onClick={openProject}>
-            <FolderOpen size={15} />
-            Abrir projeto
-          </button>
+          {inspector==='review' ? p.practiceId && <button disabled={busy} onClick={()=>void nextReview()}>Seguinte →</button> :
+          <button disabled={busy || !src} aria-pressed={inspector === 'export'} onClick={() => openView('export')}>
+            <Upload size={15}/>Exportar
+          </button>}
           <button
             disabled={!p.video.duration || busy}
-            onClick={exportProject}
+            onClick={() => void exportProject()}
             title="Guardar num ficheiro .stroke.json (Ctrl+S)"
           >
             <Download size={15} />
@@ -1646,33 +1727,11 @@ export default function Studio() {
           <ThemeToggle />
         </div>
       </header>
-      <input
-        ref={fileInput}
-        type="file"
-        accept="video/*"
-        hidden
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) newVideo(f);
-          e.target.value = '';
-        }}
-      />
-      <input
-        ref={projectInput}
-        type="file"
-        accept=".json"
-        hidden
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void importProject(f);
-          e.target.value = '';
-        }}
-      />
       <div
         className="workspace"
         data-inspector={inspector || undefined}
       >
-        <section className={`stage ${placingNow ? 'placing' : ''}`}>
+        <section className="stage">
           {src ? (
             <div
               className="video-wrap"
@@ -1692,6 +1751,12 @@ export default function Studio() {
                   setPlaying(true);
                 }}
                 onPause={() => setPlaying(false)}
+                onEnded={({currentTarget: v}) => {
+                  if (v.ended && (loop || reviewLoop.current) && !busy) {
+                    v.currentTime = (reviewLoop.current || p.segment)[0];
+                    togglePlay();
+                  }
+                }}
                 onTimeUpdate={(e) => {
                   if (!framed || e.currentTarget.paused) clock.set(e.currentTarget.currentTime);
                 }}
@@ -1720,11 +1785,11 @@ export default function Studio() {
               >
                 {(regionDraft || p.athleteRegion) && (() => {
                   const r = regionDraft || followedFrame?.region || p.athleteRegion!;
-                  return <rect x={r.x*w} y={r.y*h} width={r.width*w} height={r.height*h}
+                  return <rect className="drawing-ui" x={r.x*w} y={r.y*h} width={r.width*w} height={r.height*h}
                     fill="rgba(255,216,77,0.06)" stroke={followedFrame?.regionStatus === 'uncertain' ? '#ff885c' : '#ffd84d'} strokeWidth={2}
                     strokeDasharray="8 5" vectorEffect="non-scaling-stroke" pointerEvents="none" />;
                 })()}
-                {paths.map((path, i) => (
+                {p.showPose && paths.map((path, i) => (
                   <polyline
                     key={i}
                     points={path.points}
@@ -1740,22 +1805,17 @@ export default function Studio() {
                 {p.targetEnabled &&
                   showTarget &&
                   skeleton(reviewedTarget, INK.target, mode === 'target')}
-                {inSegment && paddleDrawing(paddle, INK.paddle)}
-                {inSegment &&
-                  p.targetEnabled &&
-                  showTarget &&
-                  paddleDrawing(targetPaddle, INK.target, true)}
               </svg>
               <DrawingLayer d={drawing} />
               <div className="hud">
                 <span className="hud-time">{fmt(time)}</span>
-                {(selectingRegion || (tracked && inSegment)) && (
+                {(selectingRegion || (tracked && inSegment && !playing)) && (
                   <span className="hud-mode">
-                    {selectingRegion ? 'Arrasta um retângulo' : MODES[mode].hud}
+                    {selectingRegion ? 'Arrasta um retângulo' : p.showPose ? MODES[mode].hud : 'Vídeo'}
                   </span>
                 )}
               </div>
-              {showAngles && !busy && corrected && !drawing.on && (
+              {p.showPose && showAngles && !busy && corrected && !drawing.on && (
                 <dl
                   className="angle-chips"
                   title="Ângulos medidos na imagem plana, não em 3D."
@@ -1769,10 +1829,10 @@ export default function Studio() {
                         </dt>
                         <dd>
                           {deg(a)}
-                          {p.targetEnabled && b !== null && (
+                          {p.targetEnabled && showTarget && b !== null && (
                             <small className="ideal">
                               {b - a >= 0 ? '+' : ''}
-                              {(b - a).toFixed(1)}°
+                              {(b - a).toFixed(0)}°
                             </small>
                           )}
                         </dd>
@@ -1782,13 +1842,11 @@ export default function Studio() {
                 </dl>
               )}
               {busy && (
-                <div className="stage-veil" data-cancelling={cancelling || undefined}>
+                <div className="stage-veil">
                   <LoaderCircle size={24} className="spin" />
                   <strong>{progress}%</strong>
-                  <Progress aria-label="Progresso da deteção" value={progress} />
-                  <button disabled={cancelling} onClick={cancelJob}>
-                    {cancelling ? 'A cancelar…' : 'Cancelar'}
-                  </button>
+                  <Progress aria-label="Progresso" value={progress} />
+                  <button onClick={cancelJob}>Cancelar</button>
                 </div>
               )}
               {(drawing.on || present) && <DrawingToolbar d={drawing} />}
@@ -1800,6 +1858,7 @@ export default function Studio() {
                   <h2>Falta o vídeo</h2>
                   <p>
                     <b>{p.video.name}</b>
+                    {!p.video.sha256 && <span className="block max-w-sm">Projeto antigo sem verificação automática. Confirma que escolhes a gravação original e guarda para a verificar no futuro.</span>}
                   </p>
                 </>
               )}
@@ -1817,14 +1876,6 @@ export default function Studio() {
                 <button onClick={() => seek(p.segment[0])}>Ir</button>
               </div>
             )}
-            {placingNow && (
-              <div className="place-hint">
-                Carrega para colocar {pointName(placingNow)}
-                <button onClick={() => setPlacing(null)} aria-label="Cancelar">
-                  <X size={14} />
-                </button>
-              </div>
-            )}
             {selectingRegion && (
               <div className="place-hint">
                 Arrasta à volta do atleta, com espaço para os braços
@@ -1833,44 +1884,27 @@ export default function Studio() {
                 </button>
               </div>
             )}
-            <div className="toasts" aria-live="polite">
-              {note.text && (
-                <div className="toast" data-tone={note.tone}>
-                  {note.tone === 'ok' ? (
-                    <CircleCheck size={16} />
-                  ) : note.tone === 'warn' ? (
-                    <TriangleAlert size={16} />
-                  ) : note.tone === 'busy' ? (
-                    <LoaderCircle size={16} className="spin" />
-                  ) : (
-                    <Info size={16} />
-                  )}
-                  <span>{note.text}</span>
-                  <button onClick={hush} aria-label="Fechar aviso">
-                    <X size={14} />
-                  </button>
-                </div>
-              )}
-            </div>
           </div>
         </section>
         {inspector && (
           <aside className="inspector" aria-label={panelTitle[inspector]}>
             <div className="inspector-head">
               <h2>{panelTitle[inspector]}</h2>
+              {(inspector === 'times' || inspector === 'review') && <Sessions project={p} src={src} busy={busy} pause={() => video.current?.pause()} />}
               {inspector === '3d' && <span className="badge">Experimental</span>}
               <button
                 className="inspector-close"
                 aria-label="Fechar painel"
                 title="Fechar painel"
-                onClick={() => setPanel(null)}
+                onClick={() => openView(null)}
               >
                 <PanelRightClose size={16} />
               </button>
             </div>
-            <div className="inspector-body">
+            <div key={inspector} className="inspector-body">
               {inspector === 'setup' && (
                 <div className="setup">
+                  {src && (h < 480 || p.video.fps < 20) && <small className="warn-text">Pouco detalhe na gravação. Confirma os pulsos e as marcações no vídeo.</small>}
                   <div className="setup-row">
                     <span className="field-label">Trecho</span>
                     <div className="segment-fields">
@@ -1917,7 +1951,7 @@ export default function Studio() {
                       </button>
                     </div>
                     <small className={segmentLength > 120 ? 'warn-text' : 'dim'}>
-                      {segmentLength.toFixed(1)} s · também se arrasta na linha do tempo
+                      {segmentLength.toFixed(1)} s · até 120 s por deteção
                     </small>
                   </div>
                   <div className="setup-row">
@@ -1965,6 +1999,7 @@ export default function Studio() {
                   >
                     Deteção detalhada
                   </Toggle>
+                  <small className="dim">Filma de lado durante 10–20 s. Mantém a câmara estável e os pulsos e o tronco visíveis. Se houver várias pessoas, seleciona a área do atleta.</small>
                   {(p.transitions?.length || 0) > 0 && (
                     <small className="dim">
                       {p.transitions!.length}{' '}
@@ -1973,11 +2008,11 @@ export default function Studio() {
                   )}
                   <button
                     className="primary full"
-                    disabled={!!blocked || selectingRegion || analyzer === 'starting'}
+                    disabled={processing || !!blocked || selectingRegion || analyzer === 'starting'}
                     onClick={startTracking}
                   >
                     <ScanLine size={17} />
-                    Detetar a minha remada
+                    {processing ? 'Deteção em fila…' : 'Detetar a minha remada'}
                   </button>
                   {blocked && !busy ? (
                     <small className="warn-text">{blocked}</small>
@@ -1985,47 +2020,6 @@ export default function Studio() {
                     analyzer === 'starting' && <small className="dim">A preparar a deteção…</small>
                   )}
                 </div>
-              )}
-              {inspector === 'tool' && mode === 'paddle' && (
-                <>
-                  <p className="help">
-                    A→B na pagaia, 1→2 na referência, sempre no mesmo sentido.
-                    Vários fotogramas animam a pagaia.
-                  </p>
-                  <div className="paddle-buttons">
-                    {PADDLE_POINTS.map(([id, label]) => (
-                      <button
-                        key={id}
-                        disabled={!src || busy || !inSegment}
-                        className={placingNow === id ? 'active' : ''}
-                        onClick={() => {
-                          video.current?.pause();
-                          setPlacing(id);
-                        }}
-                      >
-                        {paddle[id] ? <Check size={14} /> : <Plus size={14} />}
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="picked">
-                    {Object.keys(paddle).length}/4 · {deg(paddleAngle(paddle, w, h))}
-                    {!inSegment && src && <span className="warn-text"> · fora do trecho</span>}
-                  </p>
-                  <button
-                    className="full"
-                    disabled={!paddleKeyHere || busy}
-                    onClick={() =>
-                      commit({
-                        ...p,
-                        paddle: p.paddle.filter((k) => Math.abs(k.t - time) > 0.04),
-                      })
-                    }
-                  >
-                    <X size={15} />
-                    Remover marcas deste fotograma
-                  </button>
-                </>
               )}
               {inspector === 'tool' && mode === 'target' &&
                 (p.targetEnabled ? (
@@ -2040,8 +2034,7 @@ export default function Studio() {
                       className="full"
                       disabled={!corrected || busy}
                       onClick={() => {
-                        commit({ ...p, targetEnabled: true });
-                        setShowTarget(true);
+                        commit({ ...p, targetEnabled: true, showTarget:true, showPose:true });
                       }}
                     >
                       Criar movimento ideal
@@ -2051,15 +2044,76 @@ export default function Studio() {
                     )}
                   </div>
                 ))}
-              {inspector === 'times' && (
-                <StrokeComparison
-                  key={src}
-                  project={p}
-                  disabled={busy || !src}
-                  replay={stable.replay}
-                />
+              {inspector === 'export' && (
+                <div className="flex flex-col gap-3">
+                  <strong className="text-sm tabular-nums">{fmt(p.segment[0])} – {fmt(p.segment[1])}</strong>
+                  <input aria-label="Indicação no vídeo" className="rounded border border-[var(--line)] px-2 py-1 text-sm"
+                    placeholder="Indicação no vídeo (opcional)" maxLength={80}
+                    value={cue} disabled={busy} onChange={e => setCue(e.target.value)} />
+                  <button disabled={!src || busy || !p.video.duration} onClick={() => void exportVideo()}>
+                    <Download size={15} /> Exportar trecho MP4
+                  </button>
+                  <small className="dim">Inclui as anotações visíveis e o áudio original, se existir.</small>
+                </div>
               )}
+              {inspector === 'times' && <div className="pair-panel empty:hidden" ref={setPairPanel}/>}
               {inspector === 'times' && (
+                <StrokeComparison project={p} disabled={busy || !src} replay={stable.replay}
+                  setTiming={slowMotion=>{setP(x=>({...x,slowMotion}));setDirty(true);}} review={review}/>
+              )}
+              {inspector === 'times' && p.frames.length > 0 && (
+                <div className="flex flex-col gap-1">
+                  <button disabled={busy || !src} onClick={() => {
+                    const suggestions = suggestStrokes(p);
+                    const events = mergeSuggestions(p.events, suggestions, p.segment);
+                    if (events.length > 10000) {
+                      say('O projeto atingiu o limite de marcações.', 'warn');
+                      return;
+                    }
+                    if (events.length !== p.events.length || events.some((e, i) => e.id !== p.events[i].id || e.evidence !== p.events[i].evidence))
+                      commit({ ...p, events });
+                    if (!suggestions.length) say('Sem movimentos claros neste trecho. Marca a entrada e a saída com as teclas 1–4.');
+                    else if (events.some(e => e.source === 'automatic' && e.review === 'suggested' && e.t >= p.segment[0] && e.t <= p.segment[1])) hush();
+                    else say('As marcações deste trecho já foram revistas.');
+                  }}>
+                    <ScanLine size={16} /> Sugerir entradas e saídas
+                  </button>
+                </div>
+              )}
+              {inspector === 'review' && <Review key={src+':'+p.athleteId+':'+p.sessionDate} project={p} src={src} time={time}
+                busy={busy} seek={seek} inspect={()=>openView('setup')} report={() => void exportVideo(true)} filename={filename} language={language}
+                annotate={t=>{seek(t); drawing.open(true); drawing.pick('arrow',true);}}
+                layers={on=>drawing.setHidePose(!on)} shared={shared=>{setP(x=>({...x,shared}));setDirty(true);}}
+                update={(feedback,privateOnly) => {setP(x => ({...x, feedback,exported:privateOnly && x.exported})); setDirty(true);}}/>}
+              {inspector === 'session' && <>
+                <label className="grid gap-1 text-sm">Atleta
+                  <select aria-label="Atleta da sessão" className="rounded border border-(--line) bg-(--panel-2) p-2" disabled={busy} value={p.athleteId || ''} onChange={e=>{
+                    const a=roster.find(a=>a.id===e.target.value);
+                    const change=()=>{
+                      history.current = [];
+                      future.current = [];
+                      setUndoCount(0);
+                      setRedoCount(0);
+                      setCue('');
+                      setP({...p,athleteId:a?.id,athlete:a?.name,effort:{boat:a?.boat},feedback:undefined,notes:'',drawings:[],showPose:false,showTarget:false,showRaw:false,showPaths:false,showAngles:false,exported:false});
+                      setDirty(true);
+                    };
+                    if (p.feedback || p.notes || p.drawings?.length || cue || Object.values(p.effort ?? {}).some(Boolean)) askConfirm({title:'Mudar de atleta?',body:'O contexto, a avaliação, a voz, o momento, as notas privadas e os desenhos serão removidos. Não podes desfazer esta alteração.',action:'Mudar atleta',danger:true,offerSave:false,run:change});
+                    else change();
+                  }}>
+                    <option value="">{p.athlete && !p.athleteId ? p.athlete : 'Sem atleta'}</option>
+                    {p.athleteId && !roster.some(a=>a.id===p.athleteId) && <option value={p.athleteId}>{p.athlete}</option>}
+                    {roster.filter(a=>!a.archived || a.id===p.athleteId).map(a=><option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                </label>
+                <div className="grid gap-1 text-sm">Data da sessão
+                  <SessionDate value={p.sessionDate} disabled={busy}
+                    change={sessionDate => {setP({...p, sessionDate,exported:false}); setDirty(true);}}/>
+                </div>
+                <fieldset disabled={busy} className="grid min-w-0 gap-3 border-t border-(--line) pt-3">
+                  <strong className="text-sm">Contexto do esforço</strong>
+                  <EffortFields key={p.athleteId} value={p.effort} change={effort=>{setP(x=>({...x,effort}));setDirty(true);}}/>
+                </fieldset>
                 <div className="notes">
                   <label className="field-label" htmlFor="notes">
                     Notas
@@ -2075,7 +2129,14 @@ export default function Studio() {
                     }}
                   />
                 </div>
-              )}
+                <button disabled={busy} onClick={openVideo}><Upload size={15}/>{videoAction}</button>
+                <button disabled={busy} onClick={openProject}><FolderOpen size={15}/>Abrir projeto</button>
+                <details className="border-t border-(--line) pt-3 text-sm text-(--muted)">
+                  <summary className="cursor-pointer">Experimental</summary>
+                  <p className="my-2">A profundidade é uma estimativa. Confirma os movimentos no vídeo.</p>
+                  <button disabled={!tracked || busy} onClick={() => openView('3d')}><Rotate3d size={15}/>Vista 3D</button>
+                </details>
+              </>}
               {inspector === '3d' && (
                 <Pose3D project={p} time={time} available={!!src && inSegment && !busy} />
               )}
@@ -2083,12 +2144,36 @@ export default function Studio() {
           </aside>
         )}
       </div>
+      <div className="min-w-0">
+            <div className="toasts" aria-live="polite">
+              {note.text && (
+                <div className="toast" data-tone={note.tone}>
+                  {note.tone === 'ok' ? (
+                    <CircleCheck size={16} />
+                  ) : note.tone === 'warn' ? (
+                    <TriangleAlert size={16} />
+                  ) : note.tone === 'busy' ? (
+                    <LoaderCircle size={16} className="spin" />
+                  ) : (
+                    <Info size={16} />
+                  )}
+                  <span>{note.text}</span>
+                  <button onClick={hush} aria-label="Fechar aviso">
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
+            </div>
       {src && (
         <Timeline
+          present={present}
+          panel={inspector}
+          pairPanel={pairPanel}
+          review={review}
           key={src}
           project={p}
           busy={busy}
-          hasVideo={!!src}
+          src={src}
           tracked={tracked}
           flags={reviewFlags}
           bands={bands}
@@ -2108,6 +2193,56 @@ export default function Studio() {
           {transport}
         </Timeline>
       )}
+      </div>
+      </>}
+      {identity && <dialog ref={el=>{if(el && !el.open) el.showModal();}} onCancel={()=>resolveIdentity()}
+        className="m-auto w-[min(440px,94vw)] rounded-xl bg-(--panel) p-5 text-(--text) backdrop:bg-black/70">
+        <h2 className="text-lg font-semibold">Confirmar identidade</h2>
+        <p className="my-3 break-words text-sm">Confirma a quem pertence a avaliação de “{identity.name}” antes de a incluir no histórico.</p>
+        <div className="grid gap-2">
+          {identity.matches.map(a=><button key={a.id} onClick={()=>resolveIdentity(a)}>Associar a {a.name}{a.archived && ' (arquivo)'}</button>)}
+          <form className="mt-2 grid gap-2 border-t border-(--line) pt-3" onSubmit={e=>{
+            e.preventDefault();
+            const field = e.currentTarget.elements.namedItem('recipient') as HTMLInputElement;
+            const name = field.value.trim().replace(/\s+/g,' ');
+            if (!name || roster.some(a=>a.name.toLocaleLowerCase()===name.toLocaleLowerCase())) {
+              field.setCustomValidity('Indica um nome público distinto.'); field.reportValidity(); return;
+            }
+            resolveIdentity({id:crypto.randomUUID(),name,archived:false});
+          }}>
+            <label className="grid gap-1 text-sm">Novo atleta · nome público
+              <input required name="recipient" maxLength={100} defaultValue={identity.name} onInput={e=>e.currentTarget.setCustomValidity('')}/>
+            </label>
+            <button type="submit">Criar identidade</button>
+          </form>
+          <button onClick={()=>resolveIdentity()}>Cancelar</button>
+        </div>
+      </dialog>}
+      {preview && <>
+        <dialog ref={previewDialog} onCancel={e=>{e.preventDefault();if(!busy)setPreview(null);}}
+          className="m-auto w-[458px] rounded-xl bg-(--panel) p-4 text-(--text) backdrop:bg-black/80">
+          <h2 className="mb-3 truncate text-lg font-semibold">Confirmar atleta · {p.athlete}</h2>
+          <div className="grid max-h-[66vh] gap-5 overflow-y-auto">
+            {sheets!.map((sheet,index)=>{
+              const crop = index ? p.feedback!.pages![index-1].crop : p.feedback?.crop;
+              return <div key={index}>
+                {w/h>1.18 && <div className="mb-2 flex items-center gap-3 text-sm">
+                  <label><input type="checkbox" checked={crop!==undefined} disabled={busy}
+                    onChange={e=>setCrop(index,e.target.checked?50:undefined)}/> Ampliar atleta</label>
+                  {crop!==undefined && <input type="range" className="flex-1" aria-label="Enquadrar atleta" value={crop}
+                    disabled={busy} onChange={e=>setCrop(index,e.target.valueAsNumber)}/>}
+                </div>}
+                {sheet}
+              </div>;
+            })}
+          </div>
+          <div className="mt-4 flex justify-between gap-2">
+            <button disabled={busy} onClick={()=>setPreview(null)}>Voltar</button>
+            <button disabled={busy} className="primary" onClick={()=>void saveReport()}>{desktop()?'Guardar PDF':'Imprimir / PDF'}</button>
+          </div>
+        </dialog>
+        {createPortal(<div id="stroke-print"><style/>{sheets}</div>,document.body)}
+      </>}
       <Shortcuts open={keysOpen} onOpenChange={setKeysOpen} />
       <AlertDialog
         open={confirmOpen}

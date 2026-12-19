@@ -1,6 +1,7 @@
 'use client';
-import { memo, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { ChevronsDown, ChevronsUp, Flag, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { memo, useImperativeHandle, useEffect, useEffectEvent, useRef, useState, useMemo } from 'react';
+import { ArrowDown, ArrowUp, ChevronsDown, ChevronsUp, Flag, MapPinPlus, Scan, X, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   JOINTS,
   clamp,
@@ -12,7 +13,7 @@ import {
   type MotionFlag,
   type Project,
 } from '@/lib/motion';
-import { reviewed } from '@/lib/strokes';
+import { crossesBreak, pendingGroups, reviewed, strokeSummary } from '@/lib/strokes';
 import type { Drawing } from '@/lib/drawings';
 import { clock, useClock } from '@/lib/clock';
 import { editorKeysBlocked } from '@/lib/keys';
@@ -21,6 +22,7 @@ export const fmt = (t: number) =>
   `${Math.floor(t / 60)
     .toString()
     .padStart(2, '0')}:${(t % 60).toFixed(2).padStart(5, '0')}`;
+const samples = 14;
 const sideName = (s: EventMark['side']) => (s === 'Left' ? 'esquerda' : 'direita');
 const eventName = (e: Pick<EventMark, 'kind' | 'side'>) =>
   `${e.kind === 'Catch' ? 'Entrada' : 'Saída'} · ${sideName(e.side)}`;
@@ -53,11 +55,15 @@ const tickLabel = (t: number, step: number) =>
         .padStart(2, '0')}`;
 
 type Picked = { kind: 'event'; id: string } | { kind: 'transition'; index: number } | null;
-export type EditMode = 'correct' | 'paddle' | 'target';
+export type EditMode = 'correct' | 'target';
 type Props = {
+  present: boolean;
+  panel: string | null;
+  pairPanel: HTMLDivElement|null;
+  review: React.Ref<(e: EventMark) => void>;
   project: Project;
   busy: boolean;
-  hasVideo: boolean;
+  src: string;
   tracked: boolean;
   flags: MotionFlag[];
   bands: [number, number][];
@@ -68,7 +74,7 @@ type Props = {
   keysOff?: boolean;
   commit: (p: Project) => void;
   seek: (t: number) => void;
-  replay: (a: number, b: number) => void;
+  replay: (a: number, b: number, pausedAt?: number) => void;
   dragSegment: (edge: 'in' | 'out', t: number) => void;
   endSegmentEdit: () => void;
   markTransition: () => void;
@@ -91,9 +97,13 @@ function Live({ children }: { children: (t: number) => React.ReactNode }) {
  * aqui em vez de viver só em listas.
  */
 function Timeline({
+  present,
+  panel,
+  pairPanel,
+  review,
   project: p,
   busy,
-  hasVideo,
+  src,
   tracked,
   flags,
   bands,
@@ -113,11 +123,19 @@ function Timeline({
 }: Props) {
   const [picked, setPicked] = useState<Picked>(null);
   const [adjusting, setAdjusting] = useState(false);
-  // Recolhida: só o transporte e o trecho, para o vídeo crescer.
   const [folded, setFolded] = useState(false);
+  const [marking, setMarking] = useState(false);
   // A última marcação posta: fica escrita na linha em vez de abrir a marcação,
   // para se poderem pôr várias seguidas.
   const [placed, setPlaced] = useState<EventMark | null>(null);
+  const [lastPanel, setLastPanel] = useState(panel);
+  if (panel !== lastPanel) {
+    setLastPanel(panel);
+    setPicked(null);
+    setPlaced(null);
+    setAdjusting(false);
+    setMarking(false);
+  }
   // Enquanto se arrasta uma pega ou uma marcação o eixo fica parado, senão
   // fugia ao rato.
   const [held, setHeld] = useState<{ edge: 'in' | 'out' | 'mark'; view: [number, number] } | null>(
@@ -140,12 +158,14 @@ function Timeline({
   const lanesRef = useRef<HTMLDivElement>(null);
   // Largura das pistas em px, para juntar avisos a menos de 24 px uns dos outros.
   const [trackPx, setTrackPx] = useState(0);
+  const film = useRef<HTMLDivElement>(null);
+  const thumbVideo = useRef<HTMLVideoElement | null>(null);
+  const hoverTime = useRef<HTMLOutputElement>(null);
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setTrackPx(entry.contentRect.width));
     observer.observe(lanesRef.current!.querySelector('.lane-track')!);
     return () => observer.disconnect();
   }, []);
-  const unavailable = busy || !hasVideo;
   const duration = Math.max(0.01, p.video.duration);
   const fps = p.video.fps;
   const [s0, s1] = p.segment;
@@ -198,9 +218,49 @@ function Timeline({
   }
   // A arrastar a janela no mapa: onde começou o gesto.
   const [pan, setPan] = useState<{ x: number; start: number } | null>(null);
+  const panMoved = useRef(false);
   const view: [number, number] =
     held?.view ?? (zoom ? [zoom.start, zoom.start + zoom.span] : fit);
   const span = Math.max(0.01, view[1] - view[0]);
+  const first = view[0];
+  const compact = folded || present;
+  useEffect(() => {
+    if (compact) return;
+    const frames = film.current!.querySelectorAll('canvas');
+    for (const canvas of frames) canvas.getContext('2d')!.clearRect(0,0,canvas.width,canvas.height);
+    const video = thumbVideo.current ?? document.createElement('video');
+    thumbVideo.current = video;
+    let index = 0;
+    const release = () => {
+      video.onseeked = video.onloadedmetadata = video.onerror = null;
+    };
+    const sample = () => {
+      video.onseeked = draw;
+      video.currentTime = Math.min(video.duration,first + (index + .5)*span/samples);
+    };
+    const draw = () => {
+      const tile = frames[index];
+      tile.width = Math.round(tile.height * video.videoWidth / video.videoHeight);
+      tile.getContext('2d')!.drawImage(video,0,0,tile.width,tile.height);
+      if (++index < samples) sample();
+      else release();
+    };
+    const timer = window.setTimeout(()=>{
+      video.muted = true;
+      video.onerror = release;
+      if (video.src !== src) {
+        video.onloadedmetadata = sample;
+        video.src = src;
+      } else if (!video.readyState) video.onloadedmetadata = sample;
+      else if (video.seeking) video.onseeked = sample;
+      else sample();
+    },180);
+    return () => { window.clearTimeout(timer); release(); };
+  },[src,first,span,compact]);
+  useEffect(() => () => {
+    thumbVideo.current?.removeAttribute('src');
+    thumbVideo.current?.load();
+  }, []);
   const panTo = (start: number) =>
     setZoom({ start: clamp(start, 0, Math.max(0, duration - span)), span });
   /** Muda a largura da janela com `around` parado no mesmo sítio do ecrã. */
@@ -216,7 +276,7 @@ function Timeline({
   // Quando o tempo anda, o cursor não sai da janela: a reproduzir vira a
   // página, um salto longe centra-o. Arrastar a janela para outro lado fica.
   const follow = useEffectEvent((time: number) => {
-    if (!zoom || held || pan || !hasVideo || (time >= view[0] - 1e-6 && time <= view[1] + 1e-6))
+    if (!zoom || held || pan || (time >= view[0] - 1e-6 && time <= view[1] + 1e-6))
       return;
     const ahead = time > view[1];
     const near = (ahead ? time - view[1] : view[0] - time) < span * 0.25;
@@ -239,7 +299,7 @@ function Timeline({
   // ------------------------------------------------------------ scrubbing
   const track = {
     onPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-      if (unavailable || e.button !== 0) return;
+      if (busy || e.button !== 0) return;
       if ((e.target as HTMLElement).closest('button,[role="slider"]')) return;
       // Carregar no vazio larga a marcação escolhida; a ajustar, fica.
       if (!adjusting) setPicked(null);
@@ -248,7 +308,14 @@ function Timeline({
       seek(timeAt(e.clientX, e.currentTarget));
     },
     onPointerMove(e: React.PointerEvent<HTMLDivElement>) {
-      if (scrubbing.current) seek(timeAt(e.clientX, e.currentTarget));
+      const t = timeAt(e.clientX,e.currentTarget);
+      if (scrubbing.current) seek(t);
+      const label = hoverTime.current!;
+      label.value = fmt(t);
+      label.style.left = `clamp(0px, ${at(t)} - 34px, 100% - 72px)`;
+    },
+    onPointerLeave() {
+      hoverTime.current!.value = '';
     },
     onPointerUp() {
       scrubbing.current = false;
@@ -266,20 +333,20 @@ function Timeline({
     };
     return {
       role: 'slider',
-      tabIndex: unavailable ? -1 : 0,
+      tabIndex: busy ? -1 : 0,
       'aria-label': edge === 'in' ? 'Início do trecho' : 'Fim do trecho',
       'aria-valuemin': 0,
       'aria-valuemax': Number(duration.toFixed(2)),
       'aria-valuenow': Number(value.toFixed(2)),
       'aria-valuetext': fmt(value),
-      'aria-disabled': unavailable || undefined,
+      'aria-disabled': busy || undefined,
       // Encostada à ponta da pista, a área de toque vira para dentro em vez de ficar cortada.
       'data-flush': (edge === 'in' ? frac(value) : 1 - frac(value)) * trackPx < 18 || undefined,
       title: `${edge === 'in' ? 'Início' : 'Fim'} do trecho · ${fmt(value)} — arrasta`,
       className: `seg-grip seg-${edge}`,
       style: { left: at(value) },
       onPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-        if (unavailable || e.button !== 0) return;
+        if (busy || e.button !== 0) return;
         e.stopPropagation();
         e.currentTarget.setPointerCapture(e.pointerId);
         const r = e.currentTarget.getBoundingClientRect();
@@ -301,7 +368,7 @@ function Timeline({
         endSegmentEdit();
       },
       onKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-        if (unavailable) return;
+        if (busy) return;
         const step = e.shiftKey ? 1 : 1 / fps;
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           e.preventDefault();
@@ -323,12 +390,25 @@ function Timeline({
     picked?.kind === 'event' ? events.find((e) => e.id === picked.id) : undefined;
   const pickedRange =
     picked?.kind === 'transition' ? p.transitions?.[picked.index] : undefined;
+  const groups = useMemo(()=>pendingGroups(p),[p]);
+  const pair = active && groups.find(g=>g.length===2 && g.some(e=>e.id===active.id));
+  const loopPair = (start:number,end:number,pausedAt?:number) =>
+    replay(Math.max(s0,start-.18),Math.min(s1,end+.18),pausedAt);
   const choose = (e: EventMark) => {
     setPicked({ kind: 'event', id: e.id });
     setPlaced(null);
     setAdjusting(false);
-    replay(Math.max(s0, e.t - 0.6), Math.min(s1, e.t + 0.6));
+    const group=groups.find(g=>g.some(x=>x.id===e.id));
+    if (group?.length===2) {
+      pairPanel?.parentElement?.scrollTo(0,0);
+      loopPair(group[0].t,group[1].t);
+    }
+    else replay(Math.max(s0, e.t - 0.6), Math.min(s1, e.t + 0.6));
   };
+  useImperativeHandle(review, () => e => {
+    setFolded(false);
+    choose(e);
+  });
   const patch = (e: EventMark, change: Partial<EventMark>) =>
     commit({
       ...p,
@@ -339,11 +419,24 @@ function Timeline({
   /** Uma sugestão da análise lembra-se de onde vinha, mesmo depois de mudada. */
   const origin = (e: EventMark) =>
     e.source === 'automatic' && e.originalT === undefined ? { originalT: e.t } : {};
+  const canMove = (e: EventMark, next: number) => {
+    const index = events.findIndex((item) => item.id === e.id);
+    const before = events[index - 1]?.t;
+    const after = events[index + 1]?.t;
+    return (before === undefined || next > before) &&
+      (after === undefined || next < after) &&
+      !crossesBreak(p, Math.min(e.t, next), Math.max(e.t, next));
+  };
+  const moveMark = (mark: EventMark, next: number, review: EventMark['review']) => {
+    patch(mark, { t: next, source: 'manual', review, ...origin(mark) });
+    const group = groups.find(g => g.length === 2 && g.includes(mark));
+    if (group) loopPair(mark === group[0] ? next : group[0].t, mark === group[1] ? next : group[1].t, next);
+    else seek(next);
+  };
   const move = (t: number, step?: 1 | -1) => {
     if (!active) return;
     const next = markAt(t, active.t, step);
-    patch(active, { t: next, source: 'manual', review: 'suggested', ...origin(active) });
-    seek(next);
+    if (next !== active.t && canMove(active, next)) moveMark(active, next, 'suggested');
   };
   /**
    * Tirar uma marcação. Uma que veio da análise (mesmo já ajustada) fica
@@ -373,14 +466,14 @@ function Timeline({
       dragged.current = true;
       const original = p.events.find((x) => x.id === e.id);
       if (keep && original && Math.abs(d.t - d.from) > 1e-6)
-        patch(original, { t: d.t, source: 'manual', review: 'confirmed', ...origin(original) });
+        moveMark(original, d.t, original.review);
       setPicked({ kind: 'event', id: e.id });
       setPlaced(null);
       setAdjusting(false);
     };
     return {
       onPointerDown(ev: React.PointerEvent<HTMLButtonElement>) {
-        if (unavailable || ev.button !== 0) return;
+        if (busy || ev.button !== 0) return;
         ev.stopPropagation();
         ev.currentTarget.setPointerCapture(ev.pointerId);
         dragged.current = false;
@@ -390,6 +483,7 @@ function Timeline({
         const d = dragRef.current;
         if (d?.id !== e.id || (!d.moved && Math.abs(ev.clientX - d.x) < 4)) return;
         const t = markAt(timeAt(ev.clientX, ev.currentTarget.parentElement!), d.from);
+        if (!canMove(e, t)) return;
         if (!d.moved) setHeld({ edge: 'mark', view });
         if (t !== d.t || !d.moved) seek(t);
         follow({ ...d, t, moved: true });
@@ -435,7 +529,15 @@ function Timeline({
     setAdjusting(false);
     setPlaced(e);
   };
+  const decide = (review:'confirmed'|'skipped') => {
+    if (!pair) return;
+    commit({...p,events:p.events.map(e=>pair.includes(e)?{...e,review}:e)});
+    const next=groups[groups.indexOf(pair)+1] ?? groups.find(group=>group!==pair);
+    if (next) choose(next[0]);
+    else close();
+  };
   const close = () => {
+    seek(active?.t ?? clock.get());
     setPicked(null);
     setAdjusting(false);
   };
@@ -445,11 +547,24 @@ function Timeline({
    */
   const keyboard = useEffectEvent((e: KeyboardEvent) => {
     if (e.ctrlKey || e.metaKey || e.altKey || editorKeysBlocked(e)) return;
-    if (e.key === 'Escape') {
+    if (present) return;
+    if ((e.key === '+' || e.key === '=' || e.key === '-') && !busy) {
+      e.preventDefault();
+      zoomBy(e.key === '-' ? 1 / 0.6 : 0.6);
+      return;
+    }
+    if (folded || keysOff || (panel !== 'times' && !marking && !picked)) return;
+    if (pair && !busy && !e.repeat && (e.key.toLowerCase()==='x' ||
+      (e.key==='Enter' && !(e.target as HTMLElement).closest('button')))) {
+      e.preventDefault();
+      decide(e.key==='Enter'?'confirmed':'skipped');
+      return;
+    }
+    if (e.key === 'Escape' && picked) {
       close();
       return;
     }
-    if ((e.key === 'Delete' || e.key === 'Backspace') && !unavailable && !keysOff) {
+    if ((e.key === 'Delete' || e.key === 'Backspace') && !busy) {
       const last = placed && p.events.find((x) => x.id === placed.id && x.review !== 'skipped');
       if (active) removeMark(active);
       else if (pickedRange && picked?.kind === 'transition')
@@ -462,13 +577,8 @@ function Timeline({
       close();
       return;
     }
-    if ((e.key === '+' || e.key === '=' || e.key === '-') && !unavailable) {
-      e.preventDefault();
-      zoomBy(e.key === '-' ? 1 / 0.6 : 0.6);
-      return;
-    }
     const mark = MARKS.find((m) => m.key === e.key);
-    if (!mark || unavailable || !inSegment || inTransition || adjusting || keysOff) return;
+    if (!mark || busy || !inSegment || inTransition || adjusting) return;
     e.preventDefault();
     add(mark.side, mark.kind);
   });
@@ -480,7 +590,7 @@ function Timeline({
   /** Roda: aproxima onde está o rato; Shift+roda (ou a roda de lado) desliza. */
   const wheel = useEffectEvent((e: WheelEvent) => {
     const r = lanesRef.current?.querySelector('.lane-track')?.getBoundingClientRect();
-    if (!r || unavailable) return;
+    if (!r || busy) return;
     e.preventDefault();
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       panTo(view[0] + ((e.shiftKey ? e.deltaY : e.deltaX) / r.width) * span);
@@ -505,9 +615,10 @@ function Timeline({
   /** O mapa: carregar salta para ali; arrastar a janela muda o que se vê. */
   const map = {
     onPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-      if (unavailable || e.button !== 0) return;
+      if (busy || e.button !== 0) return;
       e.currentTarget.setPointerCapture(e.pointerId);
       if ((e.target as HTMLElement).classList.contains('map-window')) {
+        panMoved.current = false;
         setPan({ x: e.clientX, start: view[0] });
         return;
       }
@@ -517,36 +628,34 @@ function Timeline({
     onPointerMove(e: React.PointerEvent<HTMLDivElement>) {
       if (pan) {
         const r = e.currentTarget.getBoundingClientRect();
+        if (!panMoved.current && Math.abs(e.clientX - pan.x) <= 3) return;
+        panMoved.current = true;
         panTo(pan.start + ((e.clientX - pan.x) / r.width) * duration);
       } else if (scrubbing.current) seek(mapAt(e.clientX, e.currentTarget));
     },
-    onPointerUp() {
+    onPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+      if (pan && !panMoved.current) seek(mapAt(e.clientX, e.currentTarget));
       scrubbing.current = false;
       setPan(null);
+      panMoved.current = false;
     },
     onPointerCancel() {
       scrubbing.current = false;
       setPan(null);
+      panMoved.current = false;
     },
   };
-  const spanLabel = `${span >= 10 ? Math.round(span) : span.toFixed(1)} s`;
-  /** Tempo na água: de cada entrada até à saída seguinte do mesmo lado. */
-  const water = (list: EventMark[]) =>
-    list.flatMap((e, i) =>
-      e.kind === 'Catch' && list[i + 1]?.kind === 'Exit'
-        ? [[e.t, list[i + 1].t] as [number, number]]
-        : [],
-    );
+  const zoomed = span < duration - 1e-3;
+  const water = useMemo(()=>strokeSummary(p).pairs,[p]);
 
   // --------------------------------------------------------------- edits
   const editKeys = (
     [
       ['correct', p.corrections],
       ['target', p.target],
-      ['paddle', p.paddle],
     ] as [EditMode, Key[]][]
   ).flatMap(([mode, keys]) => keys.map((k) => ({ mode, t: k.t })));
-  const editName = { correct: 'Corpo', target: 'Ideal', paddle: 'Pagaia' };
+  const editName = { correct: 'Corpo', target: 'Ideal' };
   /**
    * Avisos a menos de 24 px uns dos outros são um só alvo, mas cada um continua
    * a ver-se; vários pontos no mesmo fotograma são uma só linha.
@@ -577,46 +686,69 @@ function Timeline({
     .sort((a, b) => a.shot[0] - b.shot[0])
     .filter((x, i, all) => i === 0 || all[i - 1].shot[0] !== x.shot[0]);
   const drawingCount = drawingTimes.length + drawingShots.length;
-  const outside = !hasVideo || !inSegment || inTransition;
+  const outside = !inSegment || inTransition;
 
+  const replayButton = active && <button className="quiet" disabled={busy} onClick={()=>choose(active)}>Rever</button>;
+  const pairControls = pair && active && <>
+              {pair.map(e=><button key={e.id} disabled={busy} aria-pressed={e.id===active.id}
+                onClick={()=>{setPicked({kind:'event',id:e.id});loopPair(pair[0].t,pair[1].t,e.t);}}>{e.kind==='Catch'?'Entrada':'Saída'} <time>{e.t.toFixed(2)} s</time></button>)}
+              {([-1,1] as const).map(step=><button key={step} disabled={busy}
+                title={step<0?'Recuar um fotograma':'Avançar um fotograma'} onClick={()=>move(active.t,step)}>{step<0?'−1':'+1'}</button>)}
+              <button className="quiet" disabled={busy} onClick={()=>commit({...p,events:p.events.map(e=>pair.includes(e)?
+                {...e,side:e.side==='Left'?'Right':'Left',source:'manual',evidence:undefined}:e)})}>Trocar lado</button>
+              <button className="quiet" title="Ignorar o par (X)" disabled={busy} onClick={()=>decide('skipped')}>Ignorar</button>
+              <button className="primary col-span-2" title="Confirmar o par (Enter)" disabled={busy} onClick={()=>decide('confirmed')}>Confirmar par</button>
+  </>;
   return (
     <section className="dock" aria-label="Linha do tempo" data-folded={folded || undefined}>
-      <button
-        className="fold"
-        aria-expanded={!folded}
-        title={folded ? 'Mostrar as pistas' : 'Esconder as pistas, para o vídeo crescer'}
-        onClick={() => setFolded(!folded)}
-      >
-        {folded ? <ChevronsUp size={14} /> : <ChevronsDown size={14} />}
-        <span className="sr-only">{folded ? 'Mostrar as pistas' : 'Esconder as pistas'}</span>
-      </button>
-      <div className="dock-head">{children}</div>
-      <div className="dock-context" aria-live="polite">
-        {active ? (
+      <div className="dock-head">
+        {children}
+        <button className="mark-switch" aria-pressed={marking} onClick={()=>{
+          if (!marking && !zoomed) setZoom(opening());
+          setMarking(!marking);
+          setFolded(false);
+        }}><MapPinPlus size={15}/>Marcar</button>
+        <button className="fold" aria-expanded={!folded}
+          title={folded ? 'Mostrar pistas' : 'Recolher pistas'} onClick={()=>setFolded(!folded)}>
+          {folded ? <ChevronsUp size={16}/> : <ChevronsDown size={16}/>}
+          <span className="sr-only">{folded ? 'Mostrar pistas' : 'Recolher pistas'}</span>
+        </button>
+      </div>
+      <div className="dock-context" data-open={transitionStart!==null ? 'transition' : marking || undefined} aria-live="polite">
+        {pair && pairPanel && active ? createPortal(<div className="grid gap-2 [@media(max-height:740px)]:gap-1">
+          <div className="flex items-center justify-between">
+            <div><span className="text-xs text-(--muted)">{groups.length} por rever</span>
+              <h3 className="text-lg! font-semibold tracking-tight">Remada {active.side==='Left'?'esquerda':'direita'}</h3></div>
+            {replayButton}
+            <button className="quiet" aria-label="Fechar a marcação" onClick={close}><X size={14}/></button>
+          </div>
+          <p className="text-xs text-(--muted) [@media(max-height:740px)]:hidden">Ajusta a entrada ou a saída por fotograma.</p>
+          <div className="pair-actions grid grid-cols-2 gap-2 [@media(max-height:740px)]:gap-y-1">{pairControls}</div>
+          <small className="dim">Tempo do vídeo · {pair[0].evidence ? 'Pá provável' : 'Sugestão pelos pulsos'} · Confirma o contacto na imagem.</small>
+        </div>,pairPanel) : active ? (
           <>
             <span className="ctx-title">
               <i className={`side-dot side-${active.side}`} />
               <strong>{eventName(active)}</strong>
               <time>{active.t.toFixed(2)} s</time>
-              <small>{reviewed(active) ? 'Confirmada' : 'Por rever'}</small>
+              <small>{reviewed(active) ? 'Confirmada' : active.source === 'automatic' ? (active.evidence ? 'Pá provável · rever' : 'Pulsos · rever') : 'Por rever'}</small>
             </span>
-            {!adjusting ? (
+            {!adjusting && replayButton}
+            {pair ? <>
+              {pairControls}
+            </> : !adjusting ? (
               <>
-                <button disabled={unavailable} onClick={() => choose(active)}>
-                  Rever
-                </button>
                 <button
-                  disabled={unavailable || reviewed(active)}
+                  disabled={busy || reviewed(active)}
                   onClick={() => {
                     patch(active, { review: 'confirmed' });
-                    seek(active.t);
                     close();
                   }}
                 >
                   Confirmar
                 </button>
                 <button
-                  disabled={unavailable}
+                  disabled={busy}
                   onClick={() => {
                     seek(active.t);
                     setAdjusting(true);
@@ -625,11 +757,10 @@ function Timeline({
                   Ajustar
                 </button>
                 <button
-                  disabled={unavailable}
+                  disabled={busy}
                   title="Remover a marcação (Delete)"
                   onClick={() => {
                     removeMark(active);
-                    seek(active.t);
                     close();
                   }}
                 >
@@ -639,7 +770,7 @@ function Timeline({
             ) : (
               <>
                 <button
-                  disabled={unavailable || active.t <= s0}
+                  disabled={busy || active.t <= s0}
                   title="Recuar a marcação um fotograma"
                   onClick={() => move(active.t, -1)}
                 >
@@ -647,7 +778,7 @@ function Timeline({
                 </button>
                 <button
                   disabled={
-                    unavailable ||
+                    busy ||
                     active.t >= Math.min(s1, p.video.duration - 1 / fps)
                   }
                   title="Avançar a marcação um fotograma"
@@ -655,12 +786,12 @@ function Timeline({
                 >
                   +1 fotograma
                 </button>
-                <button disabled={unavailable || !inSegment || inTransition} onClick={() => move(clock.get())}>
+                <button disabled={busy || !inSegment || inTransition} onClick={() => move(clock.get())}>
                   Marcar aqui
                 </button>
                 <select
                   aria-label="Lado da marcação"
-                  disabled={unavailable}
+                  disabled={busy}
                   value={active.side}
                   onChange={(e) =>
                     patch(active, {
@@ -675,7 +806,7 @@ function Timeline({
                 </select>
                 <select
                   aria-label="Tipo de marcação"
-                  disabled={unavailable}
+                  disabled={busy}
                   value={active.kind}
                   onChange={(e) =>
                     patch(active, {
@@ -689,7 +820,7 @@ function Timeline({
                   <option value="Exit">Saída</option>
                 </select>
                 <button
-                  disabled={unavailable}
+                  disabled={busy}
                   onClick={() => {
                     patch(active, { review: 'confirmed' });
                     setAdjusting(false);
@@ -717,7 +848,7 @@ function Timeline({
               </time>
               <small>Não conta como remada</small>
             </span>
-            <button disabled={unavailable} onClick={() => seek(pickedRange[0])}>
+            <button disabled={busy} onClick={() => seek(pickedRange[0])}>
               Ir
             </button>
             <button
@@ -741,6 +872,7 @@ function Timeline({
           </>
         ) : (
           <>
+            {keysOff && <strong className="warn-text">Desenho ativo · D para voltar às marcas</strong>}
             {(['Left', 'Right'] as const).map((s) => (
               <fieldset key={s} className={`mark-side side-${s}`}>
                 <legend className="sr-only">Pagaia à {sideName(s)}</legend>
@@ -750,8 +882,8 @@ function Timeline({
                   {MARKS.filter((m) => m.side === s).map((m) => (
                     <button
                       key={m.key}
-                      data-next={(next === m && !outside && !unavailable) || undefined}
-                      disabled={unavailable || outside}
+                      data-next={(next === m && !outside && !busy) || undefined}
+                      disabled={busy || outside || keysOff}
                       title={`${eventName(m)} neste fotograma (${m.key})`}
                       onClick={() => add(m.side, m.kind)}
                     >
@@ -770,11 +902,7 @@ function Timeline({
             )}
             <span className="ctx-sep" />
             <button
-              disabled={
-                busy ||
-                !hasVideo ||
-                transitionBlocked
-              }
+              disabled={busy || transitionBlocked}
               title="Trecho sem remar: viragem, pausa. Volta a detetar para aplicar."
               onClick={markTransition}
             >
@@ -788,37 +916,17 @@ function Timeline({
                 Cancelar
               </button>
             )}
-            {hasVideo && !busy && !inSegment && (
+            {!busy && !inSegment && (
               <small className="ctx-why">Fora do trecho</small>
             )}
-            {hasVideo && !busy && inSegment && inTransition && (
+            {!busy && inSegment && inTransition && (
               <small className="ctx-why">Numa transição: aqui não se marca</small>
             )}
           </>
         )}
       </div>
-      <div className="dock-map">
-        <div className="lane-label">
-          <button
-            className="lane-tool"
-            title="Afastar (−)"
-            aria-label="Afastar a linha do tempo"
-            disabled={unavailable || span >= duration - 1e-3}
-            onClick={() => zoomBy(1 / 0.6)}
-          >
-            <ZoomOut size={13} />
-          </button>
-          <button
-            className="lane-tool"
-            title="Aproximar (+, ou roda do rato)"
-            aria-label="Aproximar a linha do tempo"
-            disabled={unavailable || span <= Math.min(1, duration) + 1e-3}
-            onClick={() => zoomBy(0.6)}
-          >
-            <ZoomIn size={13} />
-          </button>
-          <small title="O que as pistas mostram">{spanLabel}</small>
-        </div>
+      {zoomed && <div className="dock-map">
+        <button className="reset-zoom" disabled={busy} title="Ver o vídeo inteiro" onClick={()=>zoomTo(duration,0,0)}>Ver tudo</button>
         <div
           className="map-track"
           title="O vídeo inteiro: carrega para saltar, arrasta a janela para ver outra parte"
@@ -837,27 +945,48 @@ function Timeline({
             .map((e) => (
               <span key={e.id} className={`map-tick side-${e.side}`} style={{ left: whole(e.t) }} />
             ))}
-          {hasVideo && <Live>{(t) => <span className="map-playhead" style={{ left: whole(t) }} />}</Live>}
-          {span < duration - 1e-3 && (
-            <span
-              className="map-window"
-              data-held={pan ? true : undefined}
-              style={{ left: whole(view[0]), width: whole(span) }}
-            />
-          )}
+          <Live>{(t) => <span className="map-playhead" style={{ left: whole(t) }} />}</Live>
+          <span className="map-window" data-held={pan ? true : undefined}
+            style={{ left: whole(view[0]), width: whole(span) }}/>
         </div>
-      </div>
+      </div>}
       <div className="lanes" ref={lanesRef}>
         <Lane
           name="Trecho"
           className="lane-ruler"
-          note={
-            <small className={segLength > 120 ? 'warn-text' : undefined}>
-              {segLength.toFixed(1)} s
-            </small>
-          }
+          note={<>
+            <small className={segLength > 120 ? 'warn-text' : undefined}>{segLength.toFixed(1)} s</small>
+            <span className="flex items-center">
+              <button
+                className="lane-tool"
+                title="Afastar (−)"
+                aria-label="Afastar a linha do tempo"
+                disabled={busy || span >= duration - 1e-3}
+                onClick={() => zoomBy(1 / 0.6)}
+              >
+                <ZoomOut size={16} />
+              </button>
+              <button
+                className="lane-tool"
+                title="Aproximar (+, ou roda do rato)"
+                aria-label="Aproximar a linha do tempo"
+                disabled={busy || span <= Math.min(1, duration) + 1e-3}
+                onClick={() => zoomBy(0.6)}
+              >
+                <ZoomIn size={16} />
+              </button>
+              {zoom && <button className="lane-tool" disabled={busy}
+                title="Ajustar ao trecho" aria-label="Ajustar ao trecho" onClick={()=>setZoom(null)}>
+                <Scan size={16}/>
+              </button>}
+            </span>
+          </>}
           track={track}
         >
+          {!compact && <div className="filmstrip absolute inset-x-0 top-[18px] bottom-0 flex overflow-hidden rounded-lg bg-(--sunk)" ref={film} aria-hidden="true">
+            {Array.from({length:samples},(_,i)=><canvas key={i} className="h-full min-w-0 flex-1 object-cover" height={90}/>)}
+          </div>}
+          <output ref={hoverTime} aria-hidden="true" className="pointer-events-none top-1/2 z-10 rounded-md bg-black/85 px-2 py-1 text-xs text-white tabular-nums empty:hidden"/>
           {scale.out.map((t) => (
             <span key={t} className="tick" style={{ left: at(t) }}>
               <span>{tickLabel(t, scale.step)}</span>
@@ -886,11 +1015,15 @@ function Timeline({
               note={<small>{list.length || ''}</small>}
               track={track}
             >
-              {water(list).filter(([a, b]) => spans(a, b)).map(([a, b]) => (
+              {groups.filter(g=>g.length===2 && g[0].side===s && spans(g[0].t,g[1].t)).map(([a,b])=>(
+                <span key={a.id} className="suggested-stroke" data-active={pair?.[0]===a || undefined}
+                  style={{left:at(a.t),width:width(a.t,b.t)}}/>
+              ))}
+              {water.filter(pair=>pair.catch.side===s && spans(pair.catch.t,pair.exit.t)).map(({catch:{t:a},exit:{t:b}}) => (
                 <span
                   key={a}
                   className="water"
-                  title={`Na água ${(b - a).toFixed(2)} s`}
+                  title={p.slowMotion ? `Na água ${((b-a)/p.slowMotion).toFixed(2)} s` : `No vídeo ${(b-a).toFixed(2)} s`}
                   style={{ left: at(a), width: width(a, b) }}
                 />
               ))}
@@ -908,7 +1041,7 @@ function Timeline({
                   data-dragging={(drag?.moved && drag.id === e.id) || undefined}
                   aria-pressed={active?.id === e.id}
                   style={{ left: at(e.t) }}
-                  disabled={unavailable}
+                  disabled={busy}
                   title={`${eventName(e)} · ${e.t.toFixed(2)} s · ${reviewed(e) ? 'confirmada' : 'por rever'} — arrasta para mover`}
                   aria-label={`${eventName(e)} em ${e.t.toFixed(2)} segundos, ${reviewed(e) ? 'confirmada' : 'por rever'}`}
                   {...draggable(e)}
@@ -917,7 +1050,7 @@ function Timeline({
                     else choose(e);
                   }}
                 >
-                  {e.kind === 'Catch' ? '↓' : '↑'}
+                  {e.kind === 'Catch' ? <ArrowDown size={14}/> : <ArrowUp size={14}/>}
                 </button>
               ))}
             </Lane>
@@ -929,7 +1062,7 @@ function Timeline({
               key={`${k.mode}-${k.t}`}
               className={`key key-${k.mode}`}
               style={{ left: at(k.t) }}
-              disabled={unavailable}
+              disabled={busy}
               title={`${editName[k.mode]} editado · ${fmt(k.t)}`}
               aria-label={`${editName[k.mode]} editado em ${fmt(k.t)}`}
               onClick={() => onKey(k.mode, k.t)}
@@ -949,7 +1082,7 @@ function Timeline({
                 key={g.t}
                 className="flag"
                 style={{ left: at(g.t), width: `calc(${width(g.t, g.end)} + 5px)` }}
-                disabled={busy || !hasVideo}
+                disabled={busy}
                 title={`${fmt(g.t)}\n${what}`}
                 aria-label={`Rever ${fmt(g.t)}: ${what}`}
                 onClick={() => onFlag(g.list[0])}
@@ -998,7 +1131,7 @@ function Timeline({
               key={`shot-${a}`}
               className="sketch-shot"
               style={{ left: at(a), width: width(a, b) }}
-              disabled={unavailable}
+              disabled={busy}
               title={`Desenho no plano ${fmt(a)} – ${fmt(b)}`}
               aria-label={`Ir para o desenho do plano ${fmt(a)} – ${fmt(b)}`}
               onClick={() => seek(t)}
@@ -1009,7 +1142,7 @@ function Timeline({
               key={t}
               className="sketch"
               style={{ left: at(t) }}
-              disabled={unavailable}
+              disabled={busy}
               title={`Desenho em ${fmt(t)}`}
               aria-label={`Ir para o desenho em ${fmt(t)}`}
               onClick={() => seek(t)}
@@ -1023,7 +1156,7 @@ function Timeline({
               <span className="outside" style={{ left: at(s1), right: 0 }} />
             </>
           )}
-          {hasVideo && <Live>{(t) => <span className="playhead" style={{ left: at(t) }} />}</Live>}
+          <Live>{(t) => <span className="playhead" style={{ left: at(t) }} />}</Live>
         </div>
       </div>
     </section>

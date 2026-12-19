@@ -1,5 +1,11 @@
-export type DesktopVideo = { id: string; name: string; size: number; url: string };
-export type DesktopProject = { id: string; text: string };
+import type { Effort, Frame, Project } from './motion';
+import type { Session } from './strokes';
+
+export type Practice = { effort?:Effort; id:string; name:string; date?:string; started:boolean; clips:BatchClip[] };
+export type BatchClip = { id:string; file:DesktopVideo; athlete:string; athleteId?:string; start:number; status:string; sessionId?:string };
+export type Athlete = { id:string; name: string; archived: boolean; language?:'pt'|'en'; squad?: string; boat?: string; goal?: string };
+export type DesktopVideo = { id: string; name: string; size: number; sha256: string; url: string };
+export type DesktopProject = { id: string; text: string; sessionId?: string };
 export type DesktopUpdate = {
   state: 'downloading' | 'ready' | 'error';
   version: string;
@@ -12,13 +18,25 @@ declare global {
   interface Window {
     strokeDesktop?: {
       config(): Promise<{ token: string; version: string; update: DesktopUpdate | null }>;
-      openProject(): Promise<DesktopProject | null>;
-      adoptProject(id: string): Promise<DesktopVideo | null>;
+      athletes(): Promise<Athlete[]>;
+      saveAthletes(athletes: Athlete[]): Promise<void>;
+      openProject(sessionId?: string): Promise<DesktopProject | null>;
+      adoptProject(id: string, hash?: string): Promise<DesktopVideo | null>;
+      openVideos(): Promise<{files:DesktopVideo[]; failed:string[]}>;
+      practice(): Promise<Practice | null>;
+      savePractice(value:Practice | null, running:boolean): Promise<void>;
+      saveBatch(text: string, video: string, summary: Omit<Session,'id'>): Promise<Session>;
       openVideo(): Promise<DesktopVideo | null>;
-      saveProject(text: string, name: string): Promise<boolean>;
+      saveReport(name: string, height: number): Promise<boolean>;
+      saveExport(data: Uint8Array, name: string, ext: 'mp4' | 'csv' | 'm4a'): Promise<boolean>;
+      removeSession(id: string): Promise<boolean>;
+      sessions(): Promise<Session[]>;
+      compareProject(id: string): Promise<{text: string; video: DesktopVideo | null}>;
+      saveProject(text: string, name: string, summary: Omit<Session, 'id'>): Promise<boolean>;
       /** PNG bytes; optional so an older shell falls back to a download. */
       saveImage?(data: Uint8Array, name: string): Promise<boolean>;
       resetProject(): Promise<void>;
+      verifyVideo(id: string, hash: string): Promise<void>;
       rememberVideo(id: string): Promise<void>;
       recover(): Promise<DesktopProject | null>;
       snapshot(text: string, dirty: boolean): Promise<void>;
@@ -59,12 +77,73 @@ const ANALYZER_ERRORS: Record<string, string> = {
 };
 export const analyzerError = (code?: string) =>
   Error(ANALYZER_ERRORS[code ?? ''] ?? 'A deteção falhou.');
-/** Reads the whole video into memory; only the analysis upload needs this. */
+export async function videoHash(file: File | DesktopVideo) {
+  if (!(file instanceof File)) return file.sha256;
+  const digest = await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,'0')).join('');
+}
+
 export async function desktopVideoFile(video: DesktopVideo) {
   // A failed read (a drive unplugged mid-copy) must not read as the analyzer being down.
+  await desktop()!.verifyVideo(video.id,video.sha256);
   try {
     const response = await fetch(video.url);
     if (response.ok) return new File([await response.blob()], video.name);
   } catch {}
   throw Error('Não foi possível abrir o vídeo.');
+}
+
+type AnalysisResult = {
+  width: number; height: number; duration: number;
+  fps: number;
+  start: number;
+  end: number;
+  frames: Frame[];
+  detected: number;
+  total: number;
+  sampleFps: number;
+  /** Cortes de câmara detetados; ausente em analisadores antigos. */
+  cuts?: [number, number][];
+};
+type JobResponse = {
+  id: string;
+  detail?: string;
+  status: string;
+  progress: number;
+  error?: string;
+  result: AnalysisResult;
+};
+export async function detect(file: File | DesktopVideo, p: Project, cancelled: {current:boolean},
+  progress: (n:number) => void, started: (id:string) => void) {
+  const form = new FormData();
+  form.append('file', file instanceof File ? file : await desktopVideoFile(file));
+  form.append('start', String(p.segment[0]));
+  form.append('end', String(p.segment[1]));
+  form.append('quality', p.analysisQuality || 'standard');
+  form.append('transitions', JSON.stringify(p.transitions || []));
+  if (p.athleteRegion) form.append('region', JSON.stringify(p.athleteRegion));
+  if (p.athleteRegion && p.followAthlete) form.append('follow', 'true');
+  const response = await analyzerFetch('/analyze', {
+    method: 'POST',
+    body: form,
+  });
+  const data = (await response.json()) as JobResponse;
+  if (!response.ok) throw analyzerError(data.detail);
+  const id = data.id;
+  started(id);
+  let stopping = false;
+  while (true) {
+    if (cancelled.current && !stopping) {
+      await analyzerFetch(`/jobs/${id}`, { method: 'DELETE' });
+      stopping = true;
+    }
+    const response = await analyzerFetch(`/jobs/${id}`);
+    const data = (await response.json()) as JobResponse;
+    if (!response.ok) throw analyzerError(data.detail);
+    progress(data.progress);
+    if (data.status === 'error') throw analyzerError(data.error);
+    if (data.status === 'cancelled' || (cancelled.current && data.status === 'done')) return;
+    if (data.status === 'done') return data.result;
+    await new Promise(resolve => setTimeout(resolve, 650));
+  }
 }

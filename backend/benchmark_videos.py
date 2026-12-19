@@ -1,4 +1,4 @@
-"""Run the unchanged detector on local MP4 clips and save reviewable projects."""
+"""Run the Standard detector on local MP4 clips and save reviewable projects."""
 import argparse
 import hashlib
 import json
@@ -35,6 +35,8 @@ def main():
               'analyzerSha256': hashlib.sha256(Path(analyzer.__file__).read_bytes()).hexdigest(),
               'model': args.model.name,
               'modelSha256': hashlib.sha256(args.model.read_bytes()).hexdigest(),
+              'armModel': analyzer.ARM_MODEL.name,
+              'armModelSha256': hashlib.sha256(analyzer.ARM_MODEL.read_bytes()).hexdigest(),
               'settings': {'maxSampleFps': 15, 'maxImageDimension': 1280,
                            'numPoses': 1, 'detectionConfidence': 0.4,
                            'presenceConfidence': 0.4, 'trackingConfidence': 0.5},
@@ -46,7 +48,7 @@ def main():
         started = time.perf_counter()
         result = analyzer.analyze(clip, 0, end)
         elapsed = time.perf_counter() - started
-        project = {'version': 1, 'name': clip.stem + ' baseline',
+        project = {'version': 2, 'name': clip.stem + ' baseline',
                    'video': {'name': clip.name, 'size': clip.stat().st_size,
                              **{k: meta[k] for k in ('duration', 'width', 'height', 'fps')}},
                    'segment': [0, end], 'frames': result['frames'],
