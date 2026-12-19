@@ -30,9 +30,9 @@ def main():
     if not args.skip_analyzer:
         run(sys.executable, '-m', 'pip', 'install', '-r', 'requirements-desktop.txt')
         run(sys.executable, 'backend/setup_model.py')
-        model_args = []
-        for variant in ('full', 'heavy'):
-            model_args.extend(['--add-data', f'{ROOT / "models" / f"pose_landmarker_{variant}.task"}{os.pathsep}models'])
+        model_args = ['--add-data', f'{ROOT / "backend" / "blade.onnx"}{os.pathsep}backend']
+        for name in ('pose_landmarker_full.task', 'pose_landmarker_heavy.task', 'rtmpose-l-384.onnx'):
+            model_args.extend(['--add-data', f'{ROOT / "models" / name}{os.pathsep}models'])
         run(sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir',
             '--name', 'stroke-analyzer', '--distpath', 'build/analyzer',
             '--workpath', 'build/pyinstaller', '--specpath', 'build', '--paths', '.',

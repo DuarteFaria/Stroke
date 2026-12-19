@@ -27,8 +27,9 @@ try:
 finally:
     writer.release()
 env = {**os.environ, 'STROKE_SMOKE_ANALYSIS_VIDEO': str(video)}
+env.pop('ELECTRON_RUN_AS_NODE', None)
 subprocess.run([str(executable), '--smoke-test'], env=env, check=True, timeout=240)
 result = json.loads(report.read_text(encoding='utf-8'))
-print(json.dumps(result, indent=2, ensure_ascii=False))
+print(json.dumps(result, indent=2))
 if not result.get('ok'):
     raise RuntimeError('Packaged desktop smoke test failed')
