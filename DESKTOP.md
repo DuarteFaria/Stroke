@@ -1,12 +1,12 @@
-# Stroke desktop
+﻿# Stroke desktop
 
 The desktop edition runs entirely on the local computer. It bundles the editor, Python analyzer, native libraries and pose model. No account, upload to the cloud, Python installation or Node installation is required for testers.
 
 ## Running a release
 
-Run `release/Stroke-0.2.0-Windows-x64-Setup.exe`, install for your Windows user, then open **Stroke** from the desktop or Start menu. The unpacked edition is `release/win-unpacked/Stroke.exe`; keep its entire folder together.
+Run `release/Stroke-0.4.0-Windows-x64-Setup.exe`, install for your Windows user, then open **Stroke** from the desktop or Start menu. The unpacked edition is `release/win-unpacked/Stroke.exe`; keep its entire folder together.
 
-For Apple Silicon Macs (M1 and newer) running macOS 14 or newer, download `Stroke-0.2.0-macOS-arm64.dmg`, open it, and drag Stroke to Applications. Open Stroke from Applications. The Mac build has a free ad-hoc signature, with no Developer ID certificate, notarization, or Apple membership. If macOS blocks first launch, use **System Settings → Privacy & Security → Open Anyway** after trying to open the app, then confirm. Managed Macs may prohibit this. Do not disable Gatekeeper globally. Intel Macs are not supported: MediaPipe 1.0.1 supplies only an arm64 macOS wheel.
+For Apple Silicon Macs (M1 and newer) running macOS 14 or newer, download `Stroke-0.4.0-macOS-arm64.dmg`, open it, and drag Stroke to Applications. Open Stroke from Applications. The Mac build has a free ad-hoc signature, with no Developer ID certificate, notarization, or Apple membership. If macOS blocks first launch, use **System Settings â†’ Privacy & Security â†’ Open Anyway** after trying to open the app, then confirm. Managed Macs may prohibit this. Do not disable Gatekeeper globally. Intel Macs are not supported: MediaPipe 1.0.1 supplies only an arm64 macOS wheel.
 
 Open a video, select up to 120 seconds and choose **Detetar o atleta**. The 1 GB video limit still applies. Use **Guardar** or Ctrl+S to save a portable `.stroke.json` project. Videos remain separate files.
 
@@ -14,7 +14,7 @@ The app remembers the video location for projects on this computer. If the video
 
 Recovery snapshots are written about a second after editor state changes, never in the middle of a drag. If the previous session has unsaved edits, the next launch offers recovery. These snapshots are not a project archive or a substitute for saving. Closing with unsaved changes offers a return to the editor or closing with recovery retained. A second launch focuses the existing window.
 
-The **Stroke** menu shows the version. **Ajuda → Exportar diagnóstico…** exports the application/analyzer log. Local recovery, video-location records, temporary analysis files and logs live in Electron's per-user application data folder (`%APPDATA%/stroke-desktop` by default). Ordinary job completion/cancellation removes temporary videos; the next launch removes leftovers from interrupted jobs.
+The **Stroke** menu shows the version. **Ajuda â†’ Exportar diagnÃ³sticoâ€¦** exports the application/analyzer log. Local recovery, video-location records, temporary analysis files and logs live in Electron's per-user application data folder (`%APPDATA%/stroke-desktop` by default). Ordinary job completion/cancellation removes temporary videos; the next launch removes leftovers from interrupted jobs.
 
 ## Development
 
@@ -44,7 +44,7 @@ This developer launch uses `.venv`; release builds use the bundled executable. T
 
 ### GitHub Actions and Releases (Windows and macOS)
 
-Open the repository's **Actions → Desktop installers → Run workflow**. The workflow must be merged into the default branch before this manual button is available. Relevant pull requests and version tags such as `v0.2.1` also trigger builds. No signing secrets are needed. Only a version tag publishes to GitHub Releases; pushes to main and pull requests just build, test and keep the installers as workflow artifacts.
+Open the repository's **Actions â†’ Desktop installers â†’ Run workflow**. The workflow must be merged into the default branch before this manual button is available. Relevant pull requests and version tags such as `v0.4.0` also trigger builds. No signing secrets are needed. Only a version tag publishes to GitHub Releases; pushes to main and pull requests just build, test and keep the installers as workflow artifacts.
 
 Each job builds on its native OS using Python 3.12, Node 24, pnpm 11.19.0, and the checked-in dependencies. Windows produces `Stroke-Windows-x64`; macOS produces `Stroke-macOS-arm64`. Download and extract the artifact ZIP to get the `.exe` or `.dmg`. Workflow artifacts and smoke diagnostics expire after seven days; published Release assets remain available. Standard runners are free for this public repository; private repositories are subject to their account's included allowance.
 
@@ -74,7 +74,7 @@ This uses separate test application data and a copy of the project. It checks th
 - Test installation, uninstall/reinstall and first launch on a clean Windows x64 computer without development runtimes.
 - Test real footage and tracking speed on a slower tester's computer. Current Windows-host checks do not establish a minimum hardware specification.
 - Test interrupted analysis, recovery and video relocation with testers.
-- The Windows installer is unsigned, so SmartScreen warns on the first install (**More info → Run anyway**). Installed copies check the Latest release on launch, download a newer version in the background and install it silently when Stroke closes; the next launch runs the new version. Updates are Windows-only: macOS needs Developer ID signing before it can update itself, so Mac users download new DMGs manually.
+- The Windows installer is unsigned, so SmartScreen warns on the first install (**More info â†’ Run anyway**). Installed copies check the Latest release on launch, download a newer version in the background and install it silently when Stroke closes; the next launch runs the new version. Updates are Windows-only: macOS needs Developer ID signing before it can update itself, so Mac users download new DMGs manually.
 - Test the downloaded macOS DMG on another Apple Silicon Mac, including first-launch approval, video playback, save/reopen, and analysis. The macOS runner's version is the initial validation baseline; compatibility with older macOS releases is not yet established.
 - Intel Mac/Linux packages and cloud features are deferred.
 
@@ -83,7 +83,7 @@ To release, bump `version` in `desktop/package.json`, add a matching `## <versio
 ### Startup diagnostics
 
 The editor loads as soon as the local server is up. The analyzer starts in the
-background and **Analisar** shows "A preparar a análise…" until it is ready. Requests
+background and **Analisar** shows "A preparar a anÃ¡liseâ€¦" until it is ready. Requests
 reach it through the local server's `/api` proxy, so the document connection policy
 never needs its port. The persistent cache keeps repeat launches fast.
 `desktop.log` now records elapsed milliseconds for analyzer spawn, editor load and
